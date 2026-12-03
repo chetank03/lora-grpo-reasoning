@@ -1,27 +1,38 @@
-# Deep Learning Project 2 — Fall 2026
+# DL Project 2: LoRA + GRPO for arithmetic reasoning
 
-## Colab
-Open `baseline_fall26.ipynb` in Google Colab, select Runtime > Change runtime type > GPU, and run all cells. Upload `mp2_fall26_student.zip` when prompted. The notebook installs pinned libraries in the current runtime, runs the scripts in a clean subprocess, evaluates the base model, trains a GRPO adapter, evaluates it, and creates `submission.csv`. It also downloads an archive of the run (adapter, logs, predictions, and traces). The GPU runtime must have a CUDA-enabled PyTorch installation. No API key or vLLM is required; internet is needed for pip and model downloads. On V100/T4 use FP16 and on A100 use BF16. If PyTorch does not support your GPU, use a compatible CUDA 12.x build (e.g., PyTorch 2.7.1 cu126 on Python 3.9–3.13 in an appropriate environment).
+Qwen2.5-0.5B-Instruct, LoRA adapter (at most 1M trainable params), trained with GRPO (TRL) on 1,800 arithmetic questions.
+Built on the course starter kit (first commit is the kit unmodified; see `STARTER_README.md`).
 
-## Local GPU / NYU HPC
-Unzip the package and run in its directory, using a single CUDA GPU.
+## Layout
+| File | What |
+|---|---|
+| `baseline.py` | Training (`train`) and inference (`predict`). Defaults reproduce the starter baseline. |
+| `reward.py` | Fixed answer parser + rewards (`basic` = starter, `shaped` = partial credit). |
+| `baseline_fall26.ipynb` | Starter Colab notebook. |
+| `train.csv`, `validation.csv`, `test.csv` | Course data. |
+| `runs/final/` | Final adapter, `config.json`, `stats.json`, `history.json` (committed). |
+| `submission.csv` | Final Kaggle submission. |
 
+## Setup
 ```bash
-python -m pip install -r requirements.txt
-python reward.py
-python baseline.py predict --data validation.csv --output base_validation.csv
-python baseline.py train --steps 5 --output smoke
-python baseline.py train --steps 150 --output run
-python baseline.py predict --adapter run/adapter --data validation.csv --output grpo_validation.csv
-python baseline.py predict --adapter run/adapter --data test.csv --output submission.csv
+# RTX 50-series (Blackwell) needs a CUDA 12.8 build of PyTorch:
+pip install torch --index-url https://download.pytorch.org/whl/cu128
+pip install -r requirements.txt
+python reward.py   # parser/reward self-test
 ```
 
-The smoke run is optional and is not the final run. Each training run starts from the original base model. The 150-step baseline uses 8 completions per optimizer step (two groups of four); it samples 300 training prompts in one pass, not all 1,800. Increase steps as compute permits. The model uses a fixed prompt and parser, greedy decoding, and a maximum of 64 new tokens. Report all experiments, peak allocated GPU memory, and elapsed time. No accuracy or runtime is guaranteed; the scripts are starter code, not a tuned solution.
+## Reproduce
+```bash
+# 1. Base model
+python baseline.py predict --data validation.csv --output results/base_validation.csv
+# 2. Starter baseline (all defaults)
+python baseline.py train --steps 150 --output runs/baseline
+python baseline.py predict --adapter runs/baseline/adapter --output results/baseline_validation.csv
+```
+Every training run writes `config.json` (all args incl. seed), `history.json` (TRL logs), and `stats.json` (params, time, peak GPU memory).
 
-## Data
-- `train.csv`: 1,800 labeled rows (the only permitted training data)
-- `validation.csv`: 300 labeled rows (evaluation / hyperparameter selection only)
-- `test.csv`: 600 unlabeled rows
-- `sample_submission.csv`: format only; sentinel `-999999` is an invalid answer
+## Inference rules followed
+Single greedy completion, at most 128 new tokens, fixed prompt (`reward.messages`) and parser (`reward.parse_answer`); prompt never sees row id or difficulty.
 
-Upload only the generated `submission.csv` to Kaggle. Retain the adapter, inference code, and logs for reproducibility. Do not use any arithmetic solver to generate leaderboard predictions.
+## Training flags
+`--rank --alpha --targets` (LoRA), `--lr --steps --seed`, `--num-gen` (group size G), `--accum` (completions per step = 2*accum), `--temperature --beta` (KL), `--max-completion`, `--reward basic|shaped`, `--curriculum` (easy to hard, no shuffle).

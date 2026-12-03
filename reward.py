@@ -18,6 +18,20 @@ def arithmetic_reward(completions, answer, **kwargs):
             0.1 if parse_answer(t) != INVALID else 0.0
             for t,a in zip(texts,answer)]
 
+def shaped_reward(completions, answer, **kwargs):
+    # 1.0 correct; valid-but-wrong gets 0.1 plus up to 0.3 for relative closeness,
+    # so hard groups where every sample is wrong still have reward variance.
+    texts = [c[0]['content'] if isinstance(c, list) else c for c in completions]
+    out = []
+    for t, a in zip(texts, answer):
+        p, a = parse_answer(t), int(a)
+        if p == a: out.append(1.0)
+        elif p == INVALID: out.append(0.0)
+        else: out.append(0.1 + 0.3 * max(0.0, 1 - abs(p - a) / max(1, abs(a))))
+    return out
+
+REWARDS = {'basic': arithmetic_reward, 'shaped': shaped_reward}
+
 def messages(expression):
     return [{'role':'user','content':f'Calculate {expression}. Use standard order of operations. Show brief working if helpful. End with a separate line FINAL: followed by the integer answer. For example: FINAL: 42'}]
 
@@ -27,4 +41,6 @@ if __name__=='__main__':
     for text in ('7','FINAL: 7\nFINAL: 8','FINAL: 7.0','FINAL: 7\nextra',''):
         assert parse_answer(text)==INVALID
     assert arithmetic_reward(['FINAL: 7','FINAL: 8','7'],[7,7,7])==[1.0,0.1,0.0]
+    s = shaped_reward(['FINAL: 100','FINAL: 90','FINAL: 300','x'],[100]*4)
+    assert s[0]==1.0 and abs(s[1]-0.37)<1e-9 and s[2]==0.1 and s[3]==0.0, s
     print('Parser and reward tests passed.')
