@@ -1,0 +1,10 @@
+runs/*
+!runs/final/
+runs/final/*
+!runs/final/adapter/
+!runs/final/*.json
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+*.zip
+wandb/
