@@ -32,8 +32,13 @@ def shaped_reward(completions, answer, **kwargs):
 
 REWARDS = {'basic': arithmetic_reward, 'shaped': shaped_reward}
 
-def messages(expression):
-    return [{'role':'user','content':f'Calculate {expression}. Use standard order of operations. Show brief working if helpful. End with a separate line FINAL: followed by the integer answer. For example: FINAL: 42'}]
+PROMPTS = {
+    'basic': 'Calculate {expression}. Use standard order of operations. Show brief working if helpful. End with a separate line FINAL: followed by the integer answer. For example: FINAL: 42',
+    'steps': 'Calculate {expression}. Use standard order of operations. Work it out step by step, one operation per line, then end with a separate line FINAL: followed by the integer answer. For example, for (52 - 19) * 4:\n52 - 19 = 33\n33 * 4 = 132\nFINAL: 132',
+}
+
+def messages(expression, prompt='basic'):
+    return [{'role':'user','content':PROMPTS[prompt].format(expression=expression)}]
 
 if __name__=='__main__':
     assert parse_answer('Working: 5 + 2 = 7\nFINAL: 7') == 7
@@ -43,4 +48,5 @@ if __name__=='__main__':
     assert arithmetic_reward(['FINAL: 7','FINAL: 8','7'],[7,7,7])==[1.0,0.1,0.0]
     s = shaped_reward(['FINAL: 100','FINAL: 90','FINAL: 300','x'],[100]*4)
     assert s[0]==1.0 and abs(s[1]-0.37)<1e-9 and s[2]==0.1 and s[3]==0.0, s
+    assert messages('1 + 2')[0]['content'].startswith('Calculate 1 + 2.') and '33 * 4' in messages('1 + 2','steps')[0]['content']
     print('Parser and reward tests passed.')
