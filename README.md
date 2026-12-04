@@ -35,7 +35,7 @@ Every training run writes `config.json` (all args incl. seed), `history.json` (T
 Single greedy completion, at most 128 new tokens, fixed prompt (`reward.messages`) and parser (`reward.parse_answer`); prompt never sees row id or difficulty.
 
 ## Training flags
-`--rank --alpha --targets` (LoRA), `--lr --steps --seed`, `--num-gen` (group size G), `--accum` (completions per step = 2*accum), `--temperature --beta` (KL), `--max-completion`, `--reward basic|shaped`, `--curriculum` (easy to hard, no shuffle), `--prompt basic|steps` (prediction reuses the training prompt from the run config).
+`--rank --alpha --targets` (LoRA), `--lr --steps --seed`, `--num-gen` (group size G), `--accum` (completions per step = 2*accum), `--temperature --beta` (KL), `--max-completion`, `--reward basic|shaped`, `--curriculum` (easy to hard, no shuffle), `--prompt basic|steps|split` (prediction reuses the training prompt from the run config).
 
 ## Results (validation, n=300; RTX 5070 Ti, seed 42)
 | Run | Prompt | Settings | All | Easy | Medium | Hard | Train time |

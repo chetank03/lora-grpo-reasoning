@@ -35,6 +35,7 @@ REWARDS = {'basic': arithmetic_reward, 'shaped': shaped_reward}
 PROMPTS = {
     'basic': 'Calculate {expression}. Use standard order of operations. Show brief working if helpful. End with a separate line FINAL: followed by the integer answer. For example: FINAL: 42',
     'steps': 'Compute {expression}. Reply with only the intermediate calculations, one per line, no explanations, then a final line FINAL: followed by the integer answer.\nExample for (52 - 19) * 4:\n52 - 19 = 33\n33 * 4 = 132\nFINAL: 132',
+    'split': 'Compute {expression}. Reply with only the intermediate calculations, one per line, no explanations, then a final line FINAL: followed by the integer answer. To multiply two two-digit numbers, split the second number into tens and ones.\nExample for (52 - 19) * 4:\n52 - 19 = 33\n33 * 4 = 132\nFINAL: 132\nExample for 34 * 27 - 15:\n34 * 20 = 680\n34 * 7 = 238\n680 + 238 = 918\n918 - 15 = 903\nFINAL: 903',
 }
 
 def messages(expression, prompt='basic'):
