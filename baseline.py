@@ -1,7 +1,7 @@
 """Single-GPU LoRA + GRPO training and deterministic inference."""
 import argparse, csv, json, time
 from pathlib import Path
-from reward import messages, parse_answer
+from reward import messages, parse_answer, INVALID
 
 MODEL = 'Qwen/Qwen2.5-0.5B-Instruct'
 CAP = 1_000_000
@@ -28,7 +28,10 @@ def train(a):
     from reward import REWARDS, TWO_DIGIT
     set_seed(a.seed)
     model,tok,bf16=load_base()
-    model=get_peft_model(model,LoraConfig(task_type='CAUSAL_LM',r=a.rank,lora_alpha=a.alpha or 2*a.rank,target_modules=a.targets.split(','),lora_dropout=0.0,bias='none'))
+    if a.init_adapter:  # continue from an SFT warm-start adapter
+        from peft import PeftModel
+        model=PeftModel.from_pretrained(model,str(a.init_adapter),is_trainable=True)
+    else: model=get_peft_model(model,LoraConfig(task_type='CAUSAL_LM',r=a.rank,lora_alpha=a.alpha or 2*a.rank,target_modules=a.targets.split(','),lora_dropout=0.0,bias='none'))
     # FP32 trainable adapters are important for FP16 gradient scaling.
     for p in model.parameters():
         if p.requires_grad: p.data=p.data.float()
@@ -107,17 +110,100 @@ def sample(a):
     a.output.write_text(''.join(json.dumps(o)+'\n' for o in out))
     print(f'{sum(o["correct"] for o in out)}/{len(out)} samples correct; {len({o["id"] for o in out if o["correct"]})}/{len(rows)} questions with a correct sample')
 
+def gen(model,tok,exprs,prompt,batch=32):
+    """Greedy completions for a list of expressions (same generation settings as predict)."""
+    import torch
+    out=[]
+    for i in range(0,len(exprs),batch):
+        prompts=[tok.apply_chat_template(messages(e,prompt),tokenize=False,add_generation_prompt=True) for e in exprs[i:i+batch]]
+        inputs=tok(prompts,padding=True,add_special_tokens=False,return_tensors='pt').to('cuda')
+        with torch.inference_mode():
+            ids=model.generate(**inputs,max_new_tokens=128,do_sample=False,pad_token_id=tok.pad_token_id,use_cache=True)
+        out+=tok.batch_decode(ids[:,inputs['input_ids'].shape[1]:],skip_special_tokens=True)
+    return out
+
+def decompose(a):
+    """Build SFT data from the model's own outputs. For A * BC - D the model is asked each sub-step as its own
+    question (A * B0, A * C, their sum, minus D) and its answers are chained into a four-line trace; the trace is
+    kept only if its final number equals the provided training label. Other questions keep the model's own
+    correct completion. Every number comes from the model; no arithmetic is computed in code."""
+    import re
+    from peft import PeftModel
+    from reward import TWO_DIGIT
+    model,tok,_=load_base()
+    if a.adapter: model=PeftModel.from_pretrained(model,str(a.adapter))
+    model.eval(); model.config.use_cache=True
+    with open(a.data,newline='') as f: rows=list(csv.DictReader(f))
+    ask=lambda exprs:[parse_answer(t) for t in gen(model,tok,exprs,a.prompt)]
+    hard=[(r,re.fullmatch(TWO_DIGIT,r['expression']).groups()) for r in rows if re.fullmatch(TWO_DIGIT,r['expression'])]
+    e1=[f'{A} * {t}0' for _,(A,t,o,D) in hard]; r1=ask(e1)
+    e2=[f'{A} * {o}' for _,(A,t,o,D) in hard]; r2=ask(e2)
+    e3=[f'{x} + {y}' for x,y in zip(r1,r2)]; r3=ask(e3)
+    e4=[f'{x} - {D}' for x,(_,(A,t,o,D)) in zip(r3,hard)]; r4=ask(e4)
+    out=[]
+    for i,(r,_) in enumerate(hard):
+        if INVALID not in (r1[i],r2[i],r3[i],r4[i]) and r4[i]==int(r['answer']):
+            out.append({'id':r['id'],'expression':r['expression'],'kind':'split','completion':f'{e1[i]} = {r1[i]}\n{e2[i]} = {r2[i]}\n{e3[i]} = {r3[i]}\n{e4[i]} = {r4[i]}\nFINAL: {r4[i]}'})
+    n_split=len(out)
+    others=[r for r in rows if not re.fullmatch(TWO_DIGIT,r['expression'])]
+    for r,t in zip(others,gen(model,tok,[r['expression'] for r in others],a.prompt)):
+        if parse_answer(t)==int(r['answer']): out.append({'id':r['id'],'expression':r['expression'],'kind':'own','completion':t.strip()})
+    a.output.parent.mkdir(parents=True,exist_ok=True)
+    a.output.write_text(''.join(json.dumps(o)+'\n' for o in out))
+    print(f'split traces kept: {n_split}/{len(hard)}; own correct completions kept: {len(out)-n_split}/{len(others)}')
+
+def sft(a):
+    """Supervised LoRA warm start on the traces from `decompose` (loss on the completion tokens only)."""
+    import random, torch
+    from peft import LoraConfig, get_peft_model
+    from transformers import set_seed
+    set_seed(a.seed); model,tok,bf16=load_base()
+    model=get_peft_model(model,LoraConfig(task_type='CAUSAL_LM',r=a.rank,lora_alpha=a.alpha or 2*a.rank,target_modules=a.targets.split(','),lora_dropout=0.0,bias='none'))
+    for p in model.parameters():
+        if p.requires_grad: p.data=p.data.float()
+    n=sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f'Trainable parameters: {n:,}'); assert 0<n<=CAP
+    data=[json.loads(l) for l in a.data.read_text().splitlines()]
+    data+=[d for d in data if d['kind']=='split']*(a.repeat_split-1)
+    a.output.mkdir(parents=True,exist_ok=True)
+    (a.output/'config.json').write_text(json.dumps({k:str(v) for k,v in vars(a).items()},indent=2))
+    tok.padding_side='right'
+    def encode(batch):
+        P=[tok.apply_chat_template(messages(d['expression'],a.prompt),tokenize=False,add_generation_prompt=True) for d in batch]
+        x=tok([p+d['completion']+'<|im_end|>' for p,d in zip(P,batch)],padding=True,add_special_tokens=False,return_tensors='pt').to('cuda')
+        labels=x['input_ids'].clone(); labels[x['attention_mask']==0]=-100
+        for i,p in enumerate(P): labels[i,:len(tok(p,add_special_tokens=False)['input_ids'])]=-100
+        return x,labels
+    opt=torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],lr=a.lr)
+    rng=random.Random(a.seed); model.train(); step=0; start=time.monotonic(); torch.cuda.reset_peak_memory_stats()
+    for ep in range(a.epochs):
+        rng.shuffle(data)
+        for i in range(0,len(data),a.batch):
+            x,labels=encode(data[i:i+a.batch])
+            with torch.autocast('cuda',dtype=torch.bfloat16 if bf16 else torch.float16):
+                loss=model(**x,labels=labels).loss
+            loss.backward(); opt.step(); opt.zero_grad(); step+=1
+            if step%20==0: print(f'epoch {ep} step {step} loss {loss.item():.4f}',flush=True)
+    tok.padding_side='left'
+    model.save_pretrained(str(a.output/'adapter')); tok.save_pretrained(str(a.output/'adapter'))
+    stats={'trainable_parameters':n,'seconds':time.monotonic()-start,'peak_allocated_gib':torch.cuda.max_memory_allocated()/2**30,'gpu':torch.cuda.get_device_name(),'examples':len(data),'epochs':a.epochs,'seed':a.seed}
+    (a.output/'stats.json').write_text(json.dumps(stats,indent=2)); print(stats)
+
 if __name__=='__main__':
     p=argparse.ArgumentParser(); sub=p.add_subparsers(dest='mode',required=True)
     t=sub.add_parser('train'); t.add_argument('--data',type=Path,default=Path('train.csv')); t.add_argument('--output',type=Path,default=Path('run')); t.add_argument('--steps',type=int,default=150); t.add_argument('--rank',type=int,default=8); t.add_argument('--lr',type=float,default=2e-5); t.add_argument('--seed',type=int,default=42)
     t.add_argument('--alpha',type=float,default=0,help='LoRA alpha (0 = 2*rank)'); t.add_argument('--targets',default='q_proj,v_proj')
     t.add_argument('--num-gen',type=int,default=4); t.add_argument('--accum',type=int,default=4); t.add_argument('--temperature',type=float,default=0.9)
     t.add_argument('--beta',type=float,default=0.02); t.add_argument('--max-completion',type=int,default=64)
-    t.add_argument('--reward',choices=['basic','shaped','format','split'],default='basic'); t.add_argument('--curriculum',action='store_true'); t.add_argument('--repeat-hard',type=int,default=1,help='times each A * BC - D question appears'); t.add_argument('--prompt',choices=['basic','steps','split'],default='basic')
+    t.add_argument('--reward',choices=['basic','shaped','format','split'],default='basic'); t.add_argument('--curriculum',action='store_true'); t.add_argument('--init-adapter',type=Path,help='start GRPO from this adapter (SFT warm start)'); t.add_argument('--repeat-hard',type=int,default=1,help='times each A * BC - D question appears'); t.add_argument('--prompt',choices=['basic','steps','split'],default='basic')
     e=sub.add_parser('predict'); e.add_argument('--data',type=Path,default=Path('validation.csv')); e.add_argument('--adapter',type=Path); e.add_argument('--output',type=Path,default=Path('predictions.csv')); e.add_argument('--batch',type=int,default=8); e.add_argument('--limit',type=int,default=0)
     e.add_argument('--max-new-tokens',type=int,default=64,choices=range(1,129),metavar='1..128'); e.add_argument('--prompt',choices=['basic','steps','split'],help='default: from the adapter run config')
     e.add_argument('--rep-penalty',type=float,default=None,help='default: model generation_config value; training samples with 1.0')
     s=sub.add_parser('sample'); s.add_argument('--data',type=Path,default=Path('train.csv')); s.add_argument('--adapter',type=Path); s.add_argument('--output',type=Path,required=True)
     s.add_argument('--prompt',choices=['basic','steps','split'],default='split'); s.add_argument('--match',default='.*',help='regex on the expression'); s.add_argument('--k',type=int,default=8)
     s.add_argument('--temperature',type=float,default=1.0); s.add_argument('--batch',type=int,default=16); s.add_argument('--seed',type=int,default=42)
-    a=p.parse_args(); {'train':train,'predict':predict,'sample':sample}[a.mode](a)
+    d=sub.add_parser('decompose'); d.add_argument('--data',type=Path,default=Path('train.csv')); d.add_argument('--adapter',type=Path); d.add_argument('--output',type=Path,required=True); d.add_argument('--prompt',choices=['basic','steps','split'],default='split')
+    f=sub.add_parser('sft'); f.add_argument('--data',type=Path,required=True); f.add_argument('--output',type=Path,required=True); f.add_argument('--prompt',choices=['basic','steps','split'],default='split')
+    f.add_argument('--rank',type=int,default=8); f.add_argument('--alpha',type=float,default=0); f.add_argument('--targets',default='q_proj,v_proj'); f.add_argument('--lr',type=float,default=2e-4)
+    f.add_argument('--epochs',type=int,default=3); f.add_argument('--batch',type=int,default=16); f.add_argument('--repeat-split',type=int,default=1); f.add_argument('--seed',type=int,default=42)
+    a=p.parse_args(); {'train':train,'predict':predict,'sample':sample,'decompose':decompose,'sft':sft}[a.mode](a)

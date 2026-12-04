@@ -37,6 +37,17 @@ Single greedy completion, at most 128 new tokens, fixed prompt (`reward.messages
 ## Training flags
 `--rank --alpha --targets` (LoRA), `--lr --steps --seed`, `--num-gen` (group size G), `--accum` (completions per step = 2*accum), `--temperature --beta` (KL), `--max-completion`, `--reward basic|shaped|format|split`, `--repeat-hard N` (reweight toward `A * BC - D`), `--curriculum` (easy to hard, no shuffle), `--prompt basic|steps|split` (prediction reuses the training prompt from the run config).
 
+## SFT warm start (optional stage)
+```bash
+# 1. Traces from the model's own outputs: each sub-step of A * BC - D is asked as its own question, the answers are
+#    chained into a four-line trace, and a trace is kept only if its final number equals the training label.
+python baseline.py decompose --adapter runs/fmt_hard5/adapter --output results/sft_traces.jsonl
+# 2. Supervised LoRA warm start on those traces
+python baseline.py sft --data results/sft_traces.jsonl --repeat-split 5 --output runs/sft_split
+# 3. GRPO from the warm start
+python baseline.py train --init-adapter runs/sft_split/adapter --steps 600 --lr 5e-5 --beta 0 --num-gen 8 --temperature 1.0 --max-completion 128 --prompt split --reward split --repeat-hard 5 --output runs/sft_grpo
+```
+
 ## Results (validation, n=300; RTX 5070 Ti, seed 42)
 | Run | Prompt | Settings | All | Easy | Medium | Hard | Train time |
 |---|---|---|---|---|---|---|---|
@@ -47,5 +58,6 @@ Single greedy completion, at most 128 new tokens, fixed prompt (`reward.messages
 | g8_lr1e-4_steps | steps | 600 steps, lr 1e-4, G=8, T=1.0, 128 tokens | 91.67% | 99% | 96% | 80% | 19.2 min |
 | g8_lr1e-4_split | split | same as above | 93.33% | 99% | 99% | 82% | 19.4 min |
 | fmt_hard5 | split | same, plus `--reward format --repeat-hard 5` | 94.33% | 100% | 100% | 83% | 21.6 min |
+| sft_split (SFT only, no GRPO on this adapter) | split | 3 epochs on 1,745 self-generated traces, lr 2e-4 | 97.67% | 98% | 99% | 96% | 13.1 min |
 
 All runs: LoRA r=8 on q_proj, v_proj (540,672 params), peak memory 1.2 to 1.4 GiB.
