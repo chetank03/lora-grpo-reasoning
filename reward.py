@@ -30,7 +30,34 @@ def shaped_reward(completions, answer, **kwargs):
         else: out.append(0.1 + 0.3 * max(0.0, 1 - abs(p - a) / max(1, abs(a))))
     return out
 
-REWARDS = {'basic': arithmetic_reward, 'shaped': shaped_reward}
+TWO_DIGIT = r'(\d+) \* (\d)([1-9]) - (\d+)'  # A * BC - D with a nonzero ones digit
+
+def split_score(text, m):
+    # Fraction of the four split-multiplication lines present. String checks only: each line must
+    # reuse the operands and the model's own earlier results; no arithmetic is computed here.
+    A, tens, ones, D = m.groups()
+    w = [x.strip() for x in text.strip().splitlines() if x.strip()][:-1]
+    def result(i, lhs):
+        mm = re.fullmatch(re.escape(lhs) + r' = (\d+)', w[i]) if lhs and i < len(w) else None
+        return mm.group(1) if mm else None
+    r1 = result(0, f'{A} * {tens}0'); r2 = result(1, f'{A} * {ones}')
+    r3 = result(2, f'{r1} + {r2}') if r1 and r2 else None
+    r4 = result(3, f'{r3} - {D}') if r3 and len(w) == 4 else None
+    return sum(x is not None for x in (r1, r2, r3, r4)) / 4
+
+def format_reward(completions, answer, expression, **kwargs):
+    # Exact match stays the main signal; A * BC - D questions earn the rest only by showing split working.
+    texts = [c[0]['content'] if isinstance(c, list) else c for c in completions]
+    out = []
+    for t, a, e in zip(texts, answer, expression):
+        p = parse_answer(t); m = re.fullmatch(TWO_DIGIT, e)
+        if not m: out.append(1.0 if p == int(a) else 0.1 if p != INVALID else 0.0)
+        else:
+            s = split_score(t, m)
+            out.append(0.6 + 0.4 * s if p == int(a) else (0.1 if p != INVALID else 0.0) + 0.2 * s)
+    return out
+
+REWARDS = {'basic': arithmetic_reward, 'shaped': shaped_reward, 'format': format_reward}
 
 PROMPTS = {
     'basic': 'Calculate {expression}. Use standard order of operations. Show brief working if helpful. End with a separate line FINAL: followed by the integer answer. For example: FINAL: 42',
@@ -50,4 +77,8 @@ if __name__=='__main__':
     s = shaped_reward(['FINAL: 100','FINAL: 90','FINAL: 300','x'],[100]*4)
     assert s[0]==1.0 and abs(s[1]-0.37)<1e-9 and s[2]==0.1 and s[3]==0.0, s
     assert messages('1 + 2')[0]['content'].startswith('Calculate 1 + 2.') and messages('1 + 2','steps')[0]['content'].startswith('Compute 1 + 2.')
+    good = '34 * 20 = 680\n34 * 7 = 238\n680 + 238 = 918\n918 - 15 = 903\nFINAL: 903'
+    f = format_reward([good, '34 * 27 - 15 = 918 - 15 = 903\nFINAL: 903', good.replace('903', '904'), 'FINAL: 1', 'FINAL: 85', 'x'],
+                      [903, 903, 903, 903, 85, 85], ['34 * 27 - 15'] * 4 + ['47 + 38'] * 2)
+    assert [round(x, 2) for x in f] == [1.0, 0.6, 0.3, 0.1, 1.0, 0.0], f
     print('Parser and reward tests passed.')
