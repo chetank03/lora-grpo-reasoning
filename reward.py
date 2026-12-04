@@ -57,7 +57,21 @@ def format_reward(completions, answer, expression, **kwargs):
             out.append(0.6 + 0.4 * s if p == int(a) else (0.1 if p != INVALID else 0.0) + 0.2 * s)
     return out
 
-REWARDS = {'basic': arithmetic_reward, 'shaped': shaped_reward, 'format': format_reward}
+def split_reward(completions, answer, expression, **kwargs):
+    # Structure first: on A * BC - D questions half the reward is for the split lines, and a correct
+    # answer only earns the other half when the full split working is shown.
+    texts = [c[0]['content'] if isinstance(c, list) else c for c in completions]
+    out = []
+    for t, a, e in zip(texts, answer, expression):
+        p = parse_answer(t); m = re.fullmatch(TWO_DIGIT, e); c = p == int(a)
+        if p == INVALID: out.append(0.0)
+        elif not m: out.append(1.0 if c else 0.1)
+        else:
+            s = split_score(t, m)
+            out.append(0.5 * s + (0.5 if c and s == 1 else 0.1 if c else 0.0))
+    return out
+
+REWARDS = {'basic': arithmetic_reward, 'shaped': shaped_reward, 'format': format_reward, 'split': split_reward}
 
 PROMPTS = {
     'basic': 'Calculate {expression}. Use standard order of operations. Show brief working if helpful. End with a separate line FINAL: followed by the integer answer. For example: FINAL: 42',
@@ -81,4 +95,7 @@ if __name__=='__main__':
     f = format_reward([good, '34 * 27 - 15 = 918 - 15 = 903\nFINAL: 903', good.replace('903', '904'), 'FINAL: 1', 'FINAL: 85', 'x'],
                       [903, 903, 903, 903, 85, 85], ['34 * 27 - 15'] * 4 + ['47 + 38'] * 2)
     assert [round(x, 2) for x in f] == [1.0, 0.6, 0.3, 0.1, 1.0, 0.0], f
+    f = split_reward([good, '34 * 27 - 15 = 918 - 15 = 903\nFINAL: 903', good.replace('903', '904'), '34 * 20 = 680\nFINAL: 1', 'x', 'FINAL: 85'],
+                     [903] * 5 + [85], ['34 * 27 - 15'] * 5 + ['47 + 38'])
+    assert [round(x, 3) for x in f] == [1.0, 0.1, 0.5, 0.125, 0.0, 1.0], f
     print('Parser and reward tests passed.')
