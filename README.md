@@ -66,5 +66,10 @@ python baseline.py train --init-adapter runs/sft_split/adapter --steps 600 --lr 
 | sft_qkvo_r7_grpo1200 (GRPO from sft_qkvo_r7, A100) | split | same GRPO settings, 1,200 steps | 99.33% | 100% | 100% | 98% | - |
 | sft2_qkvo_r7 (SFT only, round-2 traces from sft_qkvo_r7_grpo: 246/274 kept, A100) | split | LoRA r=7 on q,k,v,o | 99.33% | 100% | 100% | 98% | - |
 | sft2_qkvo_r7_grpo (GRPO from sft2_qkvo_r7, A100) | split | same GRPO settings, 600 steps | 99.33% | 100% | 100% | 98% | - |
+| sft2_qkvo_r7_grpo1200 (GRPO from sft2_qkvo_r7, A100) | split | same GRPO settings, 1,200 steps | 99.00% | 100% | 99% | 98% | - |
+| sft2_qkvo_r7_s43 (SFT only, seed 43, A100) | split | round-2 traces, LoRA r=7 on q,k,v,o | 99.00% | - | - | 97% | - |
+| sft2_qkvo_r7_grpo1200_s43 (GRPO from sft2_qkvo_r7_s43, A100) | split | same GRPO settings, 1,200 steps, seed 43 | 99.33% | 99% | 100% | 99% | - |
+| sft3_qkvo_r7 (SFT only, round-3 traces: 251/274 kept, A100) | split | LoRA r=7 on q,k,v,o | 98.33% | - | - | 96% | - |
+| sft3_qkvo_r7_grpo1200 (GRPO from sft3_qkvo_r7, A100) | split | same GRPO settings, 1,200 steps | 99.00% | 100% | 100% | 97% | - |
 
 All runs use LoRA r=8 on q_proj, v_proj (540,672 params) on an RTX 5070 Ti unless the row says otherwise. Peak memory 1.2 to 1.4 GiB.
