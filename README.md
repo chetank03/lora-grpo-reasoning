@@ -71,5 +71,10 @@ python baseline.py train --init-adapter runs/sft_split/adapter --steps 600 --lr 
 | sft2_qkvo_r7_grpo1200_s43 (GRPO from sft2_qkvo_r7_s43, A100) | split | same GRPO settings, 1,200 steps, seed 43 | 99.33% | 99% | 100% | 99% | - |
 | sft3_qkvo_r7 (SFT only, round-3 traces: 251/274 kept, A100) | split | LoRA r=7 on q,k,v,o | 98.33% | - | - | 96% | - |
 | sft3_qkvo_r7_grpo1200 (GRPO from sft3_qkvo_r7, A100) | split | same GRPO settings, 1,200 steps | 99.00% | 100% | 100% | 97% | - |
+| sub_qkvo_r7 / sub_qkvo_r7_s43 (SFT only, two-step subtraction traces: 259/300 kept, `split2` prompt, A100) | split2 | LoRA r=7 on q,k,v,o, seeds 42 / 43 | 97.33% / 99.00% | - | - | 93% / 98% | - |
+| sub_qkvo_r7_grpo / sub_qkvo_r7_grpo_s43 (GRPO from the row above, A100) | split2 | 600 steps, `--reward basic --repeat-hard 5`, seeds 42 / 43 | 98.33% / 97.33% | 100% / 99% | 99% / 99% | 96% / 94% | - |
 
 All runs use LoRA r=8 on q_proj, v_proj (540,672 params) on an RTX 5070 Ti unless the row says otherwise. Peak memory 1.2 to 1.4 GiB.
+
+Greedy decoding with `--rep-penalty 1.0` gave identical validation accuracy to the model default (1.1) for all five final adapters.
+Accuracy on the 1,800 training questions: about 99.2% for the round-2 models (sft2_qkvo_r7_grpo 99.22%, sft2_qkvo_r7_grpo1200_s43 99.17%, sft_qkvo_r7_grpo1200 99.22%), 98.83% / 99.06% for sub_qkvo_r7_grpo / _s43. Most remaining errors are the final four-digit minus two-digit subtraction.
