@@ -59,5 +59,6 @@ python baseline.py train --init-adapter runs/sft_split/adapter --steps 600 --lr 
 | g8_lr1e-4_split | split | same as above | 93.33% | 99% | 99% | 82% | 19.4 min |
 | fmt_hard5 | split | same, plus `--reward format --repeat-hard 5` | 94.33% | 100% | 100% | 83% | 21.6 min |
 | sft_split (SFT only, no GRPO on this adapter) | split | 3 epochs on 1,745 self-generated traces, lr 2e-4 | 97.67% | 98% | 99% | 96% | 13.1 min |
+| sft_grpo (GRPO from sft_split) | split | 600 steps, lr 5e-5, G=8, T=1.0, beta 0, `--reward split --repeat-hard 5` | 98.33% | 98% | 100% | 97% | 22.7 min |
 
 All runs: LoRA r=8 on q_proj, v_proj (540,672 params), peak memory 1.2 to 1.4 GiB.
