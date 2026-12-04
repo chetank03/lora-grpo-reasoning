@@ -45,5 +45,7 @@ Single greedy completion, at most 128 new tokens, fixed prompt (`reward.messages
 | Starter baseline | basic | 150 steps, lr 2e-5, G=4, T=0.9 | 48.33% | 97% | 45% | 3% | 3.6 min |
 | g8_lr1e-4_basic | basic | 600 steps, lr 1e-4, G=8, T=1.0, 128 tokens | 51.67% | 98% | 51% | 6% | 12.1 min |
 | g8_lr1e-4_steps | steps | 600 steps, lr 1e-4, G=8, T=1.0, 128 tokens | 91.67% | 99% | 96% | 80% | 19.2 min |
+| g8_lr1e-4_split | split | same as above | 93.33% | 99% | 99% | 82% | 19.4 min |
+| fmt_hard5 | split | same, plus `--reward format --repeat-hard 5` | 94.33% | 100% | 100% | 83% | 21.6 min |
 
 All runs: LoRA r=8 on q_proj, v_proj (540,672 params), peak memory 1.2 to 1.4 GiB.
