@@ -36,3 +36,14 @@ Single greedy completion, at most 128 new tokens, fixed prompt (`reward.messages
 
 ## Training flags
 `--rank --alpha --targets` (LoRA), `--lr --steps --seed`, `--num-gen` (group size G), `--accum` (completions per step = 2*accum), `--temperature --beta` (KL), `--max-completion`, `--reward basic|shaped`, `--curriculum` (easy to hard, no shuffle), `--prompt basic|steps` (prediction reuses the training prompt from the run config).
+
+## Results (validation, n=300; RTX 5070 Ti, seed 42)
+| Run | Prompt | Settings | All | Easy | Medium | Hard | Train time |
+|---|---|---|---|---|---|---|---|
+| Base model | basic | 64 tokens | 46.33% | 95% | 41% | 3% | - |
+| Base model | steps | 128 tokens | 9.67% | 20% | 7% | 2% | - |
+| Starter baseline | basic | 150 steps, lr 2e-5, G=4, T=0.9 | 48.33% | 97% | 45% | 3% | 3.6 min |
+| g8_lr1e-4_basic | basic | 600 steps, lr 1e-4, G=8, T=1.0, 128 tokens | 51.67% | 98% | 51% | 6% | 12.1 min |
+| g8_lr1e-4_steps | steps | 600 steps, lr 1e-4, G=8, T=1.0, 128 tokens | 91.67% | 99% | 96% | 80% | 19.2 min |
+
+All runs: LoRA r=8 on q_proj, v_proj (540,672 params), peak memory 1.2 to 1.4 GiB.
