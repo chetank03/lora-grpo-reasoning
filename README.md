@@ -73,6 +73,9 @@ python baseline.py train --init-adapter runs/sft_split/adapter --steps 600 --lr 
 | sft3_qkvo_r7_grpo1200 (GRPO from sft3_qkvo_r7, A100) | split | same GRPO settings, 1,200 steps | 99.00% | 100% | 100% | 97% | - |
 | sub_qkvo_r7 / sub_qkvo_r7_s43 (SFT only, two-step subtraction traces: 259/300 kept, `split2` prompt, A100) | split2 | LoRA r=7 on q,k,v,o, seeds 42 / 43 | 97.33% / 99.00% | - | - | 93% / 98% | - |
 | sub_qkvo_r7_grpo / sub_qkvo_r7_grpo_s43 (GRPO from the row above, A100) | split2 | 600 steps, `--reward basic --repeat-hard 5`, seeds 42 / 43 | 98.33% / 97.33% | 100% / 99% | 99% / 99% | 96% / 94% | - |
+| Warm-start sweep on round-2 traces (SFT only, A100; validation / 1,800 training questions) | split | baseline sft2_qkvo_r7 99.33 / 99.33; lr 4e-4 99.33 / 99.44; 6 epochs 99.00 / 99.39; 6 epochs lr 1e-4 98.67 / 99.39; traces x10, 4 epochs 99.00 / 99.17; batch 8 99.00 / 99.28 | see left | - | - | - | - |
+| Adapter layouts in the same sweep (SFT only) | split | q,v+MLP r2 98.33 / 99.11 (6 epochs 98.67 / 99.33); q,k,v,o+up,down r2 98.67 / 98.61; all seven modules r1 98.33 / 99.39 | see left | - | - | - | - |
+| hardx_s43 (GRPO from sft2_qkvo_r7_grpo1200_s43 on train_hard.csv: the 30 questions with any wrong sample out of 8, repeated 10x, A100) | split | 600 steps, lr 5e-5, split reward | 99.33% (train 99.44%) | - | - | 98% | - |
 
 All runs use LoRA r=8 on q_proj, v_proj (540,672 params) on an RTX 5070 Ti unless the row says otherwise. Peak memory 1.2 to 1.4 GiB.
 
