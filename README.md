@@ -35,7 +35,7 @@ Every training run writes `config.json` (all args incl. seed), `history.json` (T
 Single greedy completion, at most 128 new tokens, fixed prompt (`reward.messages`) and parser (`reward.parse_answer`); prompt never sees row id or difficulty.
 
 ## Training flags
-`--rank --alpha --targets` (LoRA), `--lr --steps --seed`, `--num-gen` (group size G), `--accum` (completions per step = 2*accum), `--temperature --beta` (KL), `--max-completion`, `--reward basic|shaped|format|split`, `--repeat-hard N` (reweight toward `A * BC - D`), `--curriculum` (easy to hard, no shuffle), `--prompt basic|steps|split` (prediction reuses the training prompt from the run config).
+`--rank --alpha --targets` (LoRA), `--lr --steps --seed`, `--num-gen` (group size G), `--accum` (completions per step = 2*accum), `--temperature --beta` (KL), `--max-completion`, `--reward basic|shaped|format|split`, `--repeat-hard N` (reweight toward `A * BC - D`), `--curriculum` (easy to hard, no shuffle), `--prompt basic|steps|split|split2` (prediction reuses the training prompt from the run config).
 
 ## SFT warm start (optional stage)
 ```bash

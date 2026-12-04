@@ -135,17 +135,30 @@ def decompose(a):
     model.eval(); model.config.use_cache=True
     with open(a.data,newline='') as f: rows=list(csv.DictReader(f))
     ask=lambda exprs:[parse_answer(t) for t in gen(model,tok,exprs,a.prompt)]
-    hard=[(r,re.fullmatch(TWO_DIGIT,r['expression']).groups()) for r in rows if re.fullmatch(TWO_DIGIT,r['expression'])]
-    e1=[f'{A} * {t}0' for _,(A,t,o,D) in hard]; r1=ask(e1)
-    e2=[f'{A} * {o}' for _,(A,t,o,D) in hard]; r2=ask(e2)
-    e3=[f'{x} + {y}' for x,y in zip(r1,r2)]; r3=ask(e3)
-    e4=[f'{x} - {D}' for x,(_,(A,t,o,D)) in zip(r3,hard)]; r4=ask(e4)
+    pat=r'(\d+) \* (\d)(\d) - (\d+)' if a.sub_split else TWO_DIGIT
+    hard=[(r,re.fullmatch(pat,r['expression']).groups()) for r in rows if re.fullmatch(pat,r['expression'])]
+    lines=[[] for _ in hard]; cur=[None]*len(hard); alive=[True]*len(hard)
+    def stage(exprs):  # {row index: sub-question}; appends "question = model answer" and returns the answers
+        idx=[i for i in exprs if alive[i]]; res=ask([exprs[i] for i in idx]); got={}
+        for i,v in zip(idx,res):
+            if v==INVALID: alive[i]=False
+            else: lines[i].append(f'{exprs[i]} = {v}'); got[i]=v
+        return got
+    two=[i for i,(_,(A,t,o,D)) in enumerate(hard) if o!='0']
+    r1=stage({i:f'{hard[i][1][0]} * {hard[i][1][1]}0' for i in range(len(hard))})  # A * B0 (the whole product when C is 0)
+    r2=stage({i:f'{hard[i][1][0]} * {hard[i][1][2]}' for i in two})
+    cur=dict(r1); cur.update(stage({i:f'{r1[i]} + {r2[i]}' for i in two if i in r1 and i in r2}))
+    for i in two:
+        if i not in r2: alive[i]=False
+    sub2=[i for i,(_,(A,t,o,D)) in enumerate(hard) if a.sub_split and len(D)==2 and D[1]!='0']
+    mid=stage({i:f'{cur[i]} - {hard[i][1][3][0]}0' for i in sub2 if alive[i]})
+    fin=stage({i:(f'{mid[i]} - {hard[i][1][3][1]}' if i in sub2 else f'{cur[i]} - {hard[i][1][3]}') for i in range(len(hard)) if alive[i] and (i in mid or i not in sub2)})
     out=[]
     for i,(r,_) in enumerate(hard):
-        if INVALID not in (r1[i],r2[i],r3[i],r4[i]) and r4[i]==int(r['answer']):
-            out.append({'id':r['id'],'expression':r['expression'],'kind':'split','completion':f'{e1[i]} = {r1[i]}\n{e2[i]} = {r2[i]}\n{e3[i]} = {r3[i]}\n{e4[i]} = {r4[i]}\nFINAL: {r4[i]}'})
+        if alive[i] and fin.get(i)==int(r['answer']):
+            out.append({'id':r['id'],'expression':r['expression'],'kind':'split','completion':'\n'.join(lines[i])+f'\nFINAL: {fin[i]}'})
     n_split=len(out)
-    others=[r for r in rows if not re.fullmatch(TWO_DIGIT,r['expression'])]
+    others=[r for r in rows if not re.fullmatch(pat,r['expression'])]
     for r,t in zip(others,gen(model,tok,[r['expression'] for r in others],a.prompt)):
         if parse_answer(t)==int(r['answer']): out.append({'id':r['id'],'expression':r['expression'],'kind':'own','completion':t.strip()})
     a.output.parent.mkdir(parents=True,exist_ok=True)
@@ -195,15 +208,15 @@ if __name__=='__main__':
     t.add_argument('--alpha',type=float,default=0,help='LoRA alpha (0 = 2*rank)'); t.add_argument('--targets',default='q_proj,v_proj')
     t.add_argument('--num-gen',type=int,default=4); t.add_argument('--accum',type=int,default=4); t.add_argument('--temperature',type=float,default=0.9)
     t.add_argument('--beta',type=float,default=0.02); t.add_argument('--max-completion',type=int,default=64)
-    t.add_argument('--reward',choices=['basic','shaped','format','split'],default='basic'); t.add_argument('--curriculum',action='store_true'); t.add_argument('--init-adapter',type=Path,help='start GRPO from this adapter (SFT warm start)'); t.add_argument('--repeat-hard',type=int,default=1,help='times each A * BC - D question appears'); t.add_argument('--prompt',choices=['basic','steps','split'],default='basic')
+    t.add_argument('--reward',choices=['basic','shaped','format','split'],default='basic'); t.add_argument('--curriculum',action='store_true'); t.add_argument('--init-adapter',type=Path,help='start GRPO from this adapter (SFT warm start)'); t.add_argument('--repeat-hard',type=int,default=1,help='times each A * BC - D question appears'); t.add_argument('--prompt',choices=['basic','steps','split','split2'],default='basic')
     e=sub.add_parser('predict'); e.add_argument('--data',type=Path,default=Path('validation.csv')); e.add_argument('--adapter',type=Path); e.add_argument('--output',type=Path,default=Path('predictions.csv')); e.add_argument('--batch',type=int,default=8); e.add_argument('--limit',type=int,default=0)
-    e.add_argument('--max-new-tokens',type=int,default=64,choices=range(1,129),metavar='1..128'); e.add_argument('--prompt',choices=['basic','steps','split'],help='default: from the adapter run config')
+    e.add_argument('--max-new-tokens',type=int,default=64,choices=range(1,129),metavar='1..128'); e.add_argument('--prompt',choices=['basic','steps','split','split2'],help='default: from the adapter run config')
     e.add_argument('--rep-penalty',type=float,default=None,help='default: model generation_config value; training samples with 1.0')
     s=sub.add_parser('sample'); s.add_argument('--data',type=Path,default=Path('train.csv')); s.add_argument('--adapter',type=Path); s.add_argument('--output',type=Path,required=True)
-    s.add_argument('--prompt',choices=['basic','steps','split'],default='split'); s.add_argument('--match',default='.*',help='regex on the expression'); s.add_argument('--k',type=int,default=8)
+    s.add_argument('--prompt',choices=['basic','steps','split','split2'],default='split'); s.add_argument('--match',default='.*',help='regex on the expression'); s.add_argument('--k',type=int,default=8)
     s.add_argument('--temperature',type=float,default=1.0); s.add_argument('--batch',type=int,default=16); s.add_argument('--seed',type=int,default=42)
-    d=sub.add_parser('decompose'); d.add_argument('--data',type=Path,default=Path('train.csv')); d.add_argument('--adapter',type=Path); d.add_argument('--output',type=Path,required=True); d.add_argument('--prompt',choices=['basic','steps','split'],default='split')
-    f=sub.add_parser('sft'); f.add_argument('--data',type=Path,required=True); f.add_argument('--output',type=Path,required=True); f.add_argument('--prompt',choices=['basic','steps','split'],default='split')
+    d=sub.add_parser('decompose'); d.add_argument('--data',type=Path,default=Path('train.csv')); d.add_argument('--adapter',type=Path); d.add_argument('--output',type=Path,required=True); d.add_argument('--prompt',choices=['basic','steps','split','split2'],default='split'); d.add_argument('--sub-split',action='store_true',help='also split the final subtraction into tens then ones, and cover A * B0 - D')
+    f=sub.add_parser('sft'); f.add_argument('--data',type=Path,required=True); f.add_argument('--output',type=Path,required=True); f.add_argument('--prompt',choices=['basic','steps','split','split2'],default='split')
     f.add_argument('--rank',type=int,default=8); f.add_argument('--alpha',type=float,default=0); f.add_argument('--targets',default='q_proj,v_proj'); f.add_argument('--lr',type=float,default=2e-4)
     f.add_argument('--epochs',type=int,default=3); f.add_argument('--batch',type=int,default=16); f.add_argument('--repeat-split',type=int,default=1); f.add_argument('--seed',type=int,default=42)
     a=p.parse_args(); {'train':train,'predict':predict,'sample':sample,'decompose':decompose,'sft':sft}[a.mode](a)
