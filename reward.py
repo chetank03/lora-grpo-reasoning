@@ -71,13 +71,28 @@ def split_reward(completions, answer, expression, **kwargs):
             out.append(0.5 * s + (0.5 if c and s == 1 else 0.1 if c else 0.0))
     return out
 
-REWARDS = {'basic': arithmetic_reward, 'shaped': shaped_reward, 'format': format_reward, 'split': split_reward}
+def chunk_reward(completions, answer, expression, **kwargs):
+    # Exact match, with the full reward on A * BC - D questions only when the working is written out
+    # (at least six calculation lines); a line count only, no arithmetic.
+    texts = [c[0]['content'] if isinstance(c, list) else c for c in completions]
+    out = []
+    for t, a, e in zip(texts, answer, expression):
+        p = parse_answer(t); c = p == int(a)
+        if p == INVALID: out.append(0.0)
+        elif not re.fullmatch(TWO_DIGIT, e): out.append(1.0 if c else 0.1)
+        else:
+            full = len([x for x in t.strip().splitlines() if x.strip()]) >= 7
+            out.append((1.0 if full else 0.3) if c else (0.3 if full else 0.1))
+    return out
+
+REWARDS = {'basic': arithmetic_reward, 'shaped': shaped_reward, 'format': format_reward, 'split': split_reward, 'chunk': chunk_reward}
 
 PROMPTS = {
     'basic': 'Calculate {expression}. Use standard order of operations. Show brief working if helpful. End with a separate line FINAL: followed by the integer answer. For example: FINAL: 42',
     'steps': 'Compute {expression}. Reply with only the intermediate calculations, one per line, no explanations, then a final line FINAL: followed by the integer answer.\nExample for (52 - 19) * 4:\n52 - 19 = 33\n33 * 4 = 132\nFINAL: 132',
     'split': 'Compute {expression}. Reply with only the intermediate calculations, one per line, no explanations, then a final line FINAL: followed by the integer answer. To multiply two two-digit numbers, split the second number into tens and ones.\nExample for (52 - 19) * 4:\n52 - 19 = 33\n33 * 4 = 132\nFINAL: 132\nExample for 34 * 27 - 15:\n34 * 20 = 680\n34 * 7 = 238\n680 + 238 = 918\n918 - 15 = 903\nFINAL: 903',
     'split2': 'Compute {expression}. Reply with only the intermediate calculations, one per line, no explanations, then a final line FINAL: followed by the integer answer. To multiply two two-digit numbers, split the second number into tens and ones. To subtract a two-digit number, subtract its tens first, then its ones.\nExample for (52 - 19) * 4:\n52 - 19 = 33\n33 * 4 = 132\nFINAL: 132\nExample for 34 * 27 - 15:\n34 * 20 = 680\n34 * 7 = 238\n680 + 238 = 918\n918 - 10 = 908\n908 - 5 = 903\nFINAL: 903',
+    'chunk': 'Compute {expression}. Reply with only the intermediate calculations, one per line, no explanations, then a final line FINAL: followed by the integer answer. To multiply two two-digit numbers, split the second number into tens and ones. Add and subtract large numbers in two parts: the last two digits first, then the leading digits with the carry or borrow.\nExample for (52 - 19) * 4:\n52 - 19 = 33\n33 * 4 = 132\nFINAL: 132\nExample for 38 * 79 - 46:\n38 * 70 = 2660\n38 * 9 = 342\n60 + 42 = 102\n26 + 3 + 1 = 30\n2660 + 342 = 3002\n102 - 46 = 56\n30 - 1 = 29\n3002 - 46 = 2956\nFINAL: 2956',
 }
 
 def messages(expression, prompt='basic'):
@@ -99,4 +114,7 @@ if __name__=='__main__':
     f = split_reward([good, '34 * 27 - 15 = 918 - 15 = 903\nFINAL: 903', good.replace('903', '904'), '34 * 20 = 680\nFINAL: 1', 'x', 'FINAL: 85'],
                      [903] * 5 + [85], ['34 * 27 - 15'] * 5 + ['47 + 38'])
     assert [round(x, 3) for x in f] == [1.0, 0.1, 0.5, 0.125, 0.0, 1.0], f
+    ch = '38 * 70 = 2660\n38 * 9 = 342\n60 + 42 = 102\n26 + 3 + 1 = 30\n2660 + 342 = 3002\n102 - 46 = 56\n30 - 1 = 29\n3002 - 46 = 2956\nFINAL: 2956'
+    f = chunk_reward([ch, 'FINAL: 2956', ch.replace('2956', '2957'), 'FINAL: 1', 'x'], [2956] * 5, ['38 * 79 - 46'] * 5)
+    assert f == [1.0, 0.3, 0.3, 0.1, 0.0], f
     print('Parser and reward tests passed.')

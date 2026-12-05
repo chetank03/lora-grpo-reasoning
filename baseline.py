@@ -45,7 +45,7 @@ def train(a):
     if a.repeat_hard>1: rows+=[r for r in rows if re.fullmatch(TWO_DIGIT,r['expression'])]*(a.repeat_hard-1)  # reweight toward A * BC - D
     ds=Dataset.from_list([{'prompt':messages(r['expression'],a.prompt),'answer':int(r['answer']),'expression':r['expression']} for r in rows])
     # num_gen completions per prompt; 2 completions per forward/backward microbatch; 2*accum completions per optimizer step.
-    cfg=GRPOConfig(output_dir=str(a.output),max_steps=a.steps,per_device_train_batch_size=2,gradient_accumulation_steps=a.accum,num_generations=a.num_gen,max_prompt_length=256,max_completion_length=a.max_completion,learning_rate=a.lr,temperature=a.temperature,top_p=1.0,top_k=None,beta=a.beta,loss_type='grpo',num_iterations=1,fp16=not bf16,bf16=bf16,gradient_checkpointing=True,gradient_checkpointing_kwargs={'use_reentrant':False},use_vllm=False,logging_steps=5,save_strategy='no',report_to='none',remove_unused_columns=False,shuffle_dataset=not a.curriculum,seed=a.seed)
+    cfg=GRPOConfig(output_dir=str(a.output),max_steps=a.steps,per_device_train_batch_size=2,gradient_accumulation_steps=a.accum,num_generations=a.num_gen,max_prompt_length=384,max_completion_length=a.max_completion,learning_rate=a.lr,temperature=a.temperature,top_p=1.0,top_k=None,beta=a.beta,loss_type='grpo',num_iterations=1,fp16=not bf16,bf16=bf16,gradient_checkpointing=True,gradient_checkpointing_kwargs={'use_reentrant':False},use_vllm=False,logging_steps=5,save_strategy='no',report_to='none',remove_unused_columns=False,shuffle_dataset=not a.curriculum,seed=a.seed)
     trainer=GRPOTrainer(model=model,args=cfg,processing_class=tok,reward_funcs=REWARDS[a.reward],train_dataset=ds)
     start=time.monotonic(); torch.cuda.reset_peak_memory_stats()
     trainer.train()
@@ -135,7 +135,7 @@ def decompose(a):
     if a.adapter: model=PeftModel.from_pretrained(model,str(a.adapter))
     model.eval(); model.config.use_cache=True
     with open(a.data,newline='') as f: rows=list(csv.DictReader(f))
-    pat=r'(\d+) \* (\d)(\d) - (\d+)' if (a.sub_split or a.cover_zero) else TWO_DIGIT
+    pat=r'(\d+) \* (\d)(\d) - (\d+)' if (a.sub_split or a.cover_zero or a.chunk) else TWO_DIGIT
     hard=[(r,re.fullmatch(pat,r['expression']).groups()) for r in rows if re.fullmatch(pat,r['expression'])]
     def build(todo,temperature):  # one pass over the questions in todo; returns {row index: verified trace}
         ask=lambda exprs:[parse_answer(t) for t in gen(model,tok,exprs,a.prompt,temperature=temperature)]
@@ -155,6 +155,48 @@ def decompose(a):
         mid=stage({i:f'{cur[i]} - {hard[i][1][3][0]}0' for i in sub2 if i in alive})
         fin=stage({i:(f'{mid[i]} - {hard[i][1][3][1]}' if i in sub2 else f'{cur[i]} - {hard[i][1][3]}') for i in todo if i in alive and (i in mid or i not in sub2)})
         return {i:'\n'.join(lines[i])+f'\nFINAL: {fin[i]}' for i in todo if i in alive and fin.get(i)==int(hard[i][0]['answer'])}
+    def build_chunk(todo,temperature):
+        # Same idea, but sums and differences are done on the last two digits first, then the leading digits with
+        # the carry or borrow. Code only slices digit strings and compares; every result is a model answer.
+        def ask(exprs):  # {key: sub-question} -> {key: model answer}, invalid answers dropped
+            keys=list(exprs); res=[parse_answer(t) for t in gen(model,tok,[exprs[k] for k in keys],a.prompt,temperature=temperature)]
+            return {k:v for k,v in zip(keys,res) if v!=INVALID and v>=0}
+        lo=lambda x:str(int(str(x)[-2:])); hi=lambda x:str(x)[:-2] or '0'
+        lines={i:[] for i in todo}; R={}
+        two=[i for i in todo if hard[i][1][2]!='0']
+        P=ask({i:f'{hard[i][1][0]} * {hard[i][1][1]}0' for i in todo})
+        for i in P: lines[i].append(f'{hard[i][1][0]} * {hard[i][1][1]}0 = {P[i]}')
+        Q=ask({i:f'{hard[i][1][0]} * {hard[i][1][2]}' for i in two if i in P})
+        for i in Q: lines[i].append(f'{hard[i][1][0]} * {hard[i][1][2]} = {Q[i]}')
+        for i in P:
+            if i not in two: R[i]=str(P[i])
+        S=ask({i:f'{lo(P[i])} + {lo(Q[i])}' for i in Q}); S={i:v for i,v in S.items() if v<=198}
+        terms={i:[hi(P[i])]+([hi(Q[i])] if hi(Q[i])!='0' else [])+(['1'] if len(str(S[i]))==3 else []) for i in S}
+        t1=ask({i:f'{terms[i][0]} + {terms[i][1]}' for i in S if len(terms[i])>=2})
+        t2=ask({i:f'{t1[i]} + 1' for i in t1 if len(terms[i])==3})
+        for i in S:
+            lines[i].append(f'{lo(P[i])} + {lo(Q[i])} = {S[i]}')
+            if len(terms[i])==1: h=terms[i][0]
+            else:
+                h=(t2 if len(terms[i])==3 else t1).get(i)
+                if h is None: continue
+                lines[i].append(' + '.join(terms[i])+f' = {h}')
+            R[i]=f'{h}{str(S[i])[-2:].zfill(2)}'; lines[i].append(f'{P[i]} + {Q[i]} = {R[i]}')
+        D={i:hard[i][1][3] for i in R}
+        borrow={i for i in R if int(lo(R[i]))<int(D[i])}
+        d=ask({i:(f'1{lo(R[i]).zfill(2)} - {D[i]}' if i in borrow else f'{lo(R[i])} - {D[i]}') for i in R}); d={i:v for i,v in d.items() if v<=99}
+        h2=ask({i:f'{hi(R[i])} - 1' for i in borrow if i in d and hi(R[i])!='0'})
+        out={}
+        for i in d:
+            if i in borrow:
+                if i not in h2: continue
+                lines[i]+=[f'1{lo(R[i]).zfill(2)} - {D[i]} = {d[i]}',f'{hi(R[i])} - 1 = {h2[i]}']; head=str(h2[i])
+            else:
+                lines[i].append(f'{lo(R[i])} - {D[i]} = {d[i]}'); head=hi(R[i])
+            fin=str(int(head+str(d[i]).zfill(2))); lines[i].append(f'{R[i]} - {D[i]} = {fin}')
+            if int(fin)==int(hard[i][0]['answer']): out[i]='\n'.join(lines[i])+f'\nFINAL: {fin}'
+        return out
+    if a.chunk: build=build_chunk
     done=build(list(range(len(hard))),0); first=set(done)
     for _ in range(a.retries):  # sampled retries for the questions whose greedy trace missed the label
         todo=[i for i in range(len(hard)) if i not in done]
@@ -162,6 +204,7 @@ def decompose(a):
         done.update(build(todo,a.temperature))
     out=[{'id':hard[i][0]['id'],'expression':hard[i][0]['expression'],'kind':'split','recovered':i not in first,'completion':done[i]} for i in sorted(done)]
     print(f'greedy traces: {len(first)}/{len(hard)}; recovered by sampling: {len(done)-len(first)}')
+    if tok is not None and out: print('longest trace in tokens:',max(len(tok(o['completion'],add_special_tokens=False)['input_ids']) for o in out))
     n_split=len(out)
     others=[r for r in rows if not re.fullmatch(pat,r['expression'])]
     for r,t in zip(others,gen(model,tok,[r['expression'] for r in others],a.prompt)):
@@ -214,16 +257,16 @@ if __name__=='__main__':
     t.add_argument('--alpha',type=float,default=0,help='LoRA alpha (0 = 2*rank)'); t.add_argument('--targets',default='q_proj,v_proj')
     t.add_argument('--num-gen',type=int,default=4); t.add_argument('--accum',type=int,default=4); t.add_argument('--temperature',type=float,default=0.9)
     t.add_argument('--beta',type=float,default=0.02); t.add_argument('--max-completion',type=int,default=64)
-    t.add_argument('--reward',choices=['basic','shaped','format','split'],default='basic'); t.add_argument('--curriculum',action='store_true'); t.add_argument('--init-adapter',type=Path,help='start GRPO from this adapter (SFT warm start)'); t.add_argument('--repeat-hard',type=int,default=1,help='times each A * BC - D question appears'); t.add_argument('--prompt',choices=['basic','steps','split','split2'],default='basic')
+    t.add_argument('--reward',choices=['basic','shaped','format','split','chunk'],default='basic'); t.add_argument('--curriculum',action='store_true'); t.add_argument('--init-adapter',type=Path,help='start GRPO from this adapter (SFT warm start)'); t.add_argument('--repeat-hard',type=int,default=1,help='times each A * BC - D question appears'); t.add_argument('--prompt',choices=['basic','steps','split','split2','chunk'],default='basic')
     e=sub.add_parser('predict'); e.add_argument('--data',type=Path,default=Path('validation.csv')); e.add_argument('--adapter',type=Path); e.add_argument('--output',type=Path,default=Path('predictions.csv')); e.add_argument('--batch',type=int,default=8); e.add_argument('--limit',type=int,default=0)
-    e.add_argument('--max-new-tokens',type=int,default=64,choices=range(1,129),metavar='1..128'); e.add_argument('--prompt',choices=['basic','steps','split','split2'],help='default: from the adapter run config')
+    e.add_argument('--max-new-tokens',type=int,default=64,choices=range(1,129),metavar='1..128'); e.add_argument('--prompt',choices=['basic','steps','split','split2','chunk'],help='default: from the adapter run config')
     e.add_argument('--rep-penalty',type=float,default=None,help='default: model generation_config value; training samples with 1.0')
     s=sub.add_parser('sample'); s.add_argument('--data',type=Path,default=Path('train.csv')); s.add_argument('--adapter',type=Path); s.add_argument('--output',type=Path,required=True)
-    s.add_argument('--prompt',choices=['basic','steps','split','split2'],default='split'); s.add_argument('--match',default='.*',help='regex on the expression'); s.add_argument('--k',type=int,default=8)
+    s.add_argument('--prompt',choices=['basic','steps','split','split2','chunk'],default='split'); s.add_argument('--match',default='.*',help='regex on the expression'); s.add_argument('--k',type=int,default=8)
     s.add_argument('--temperature',type=float,default=1.0); s.add_argument('--batch',type=int,default=16); s.add_argument('--seed',type=int,default=42)
-    d=sub.add_parser('decompose'); d.add_argument('--data',type=Path,default=Path('train.csv')); d.add_argument('--adapter',type=Path); d.add_argument('--output',type=Path,required=True); d.add_argument('--prompt',choices=['basic','steps','split','split2'],default='split'); d.add_argument('--sub-split',action='store_true',help='also split the final subtraction into tens then ones, and cover A * B0 - D')
-    d.add_argument('--cover-zero',action='store_true',help='also write traces for A * B0 - D'); d.add_argument('--retries',type=int,default=0,help='sampled retries for questions whose greedy trace misses the label'); d.add_argument('--temperature',type=float,default=0.8)
-    f=sub.add_parser('sft'); f.add_argument('--data',type=Path,required=True); f.add_argument('--output',type=Path,required=True); f.add_argument('--prompt',choices=['basic','steps','split','split2'],default='split')
+    d=sub.add_parser('decompose'); d.add_argument('--data',type=Path,default=Path('train.csv')); d.add_argument('--adapter',type=Path); d.add_argument('--output',type=Path,required=True); d.add_argument('--prompt',choices=['basic','steps','split','split2','chunk'],default='split'); d.add_argument('--sub-split',action='store_true',help='also split the final subtraction into tens then ones, and cover A * B0 - D')
+    d.add_argument('--cover-zero',action='store_true',help='also write traces for A * B0 - D'); d.add_argument('--chunk',action='store_true',help='write the sum and the difference in two-digit chunks (train on these with --prompt chunk)'); d.add_argument('--retries',type=int,default=0,help='sampled retries for questions whose greedy trace misses the label'); d.add_argument('--temperature',type=float,default=0.8)
+    f=sub.add_parser('sft'); f.add_argument('--data',type=Path,required=True); f.add_argument('--output',type=Path,required=True); f.add_argument('--prompt',choices=['basic','steps','split','split2','chunk'],default='split')
     f.add_argument('--rank',type=int,default=8); f.add_argument('--alpha',type=float,default=0); f.add_argument('--targets',default='q_proj,v_proj'); f.add_argument('--lr',type=float,default=2e-4)
     f.add_argument('--epochs',type=int,default=3); f.add_argument('--batch',type=int,default=16); f.add_argument('--repeat-split',type=int,default=1); f.add_argument('--repeat-recovered',type=int,default=1,help='extra weight for traces recovered by sampling'); f.add_argument('--seed',type=int,default=42)
     a=p.parse_args(); {'train':train,'predict':predict,'sample':sample,'decompose':decompose,'sft':sft}[a.mode](a)
