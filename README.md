@@ -77,6 +77,8 @@ python baseline.py train --init-adapter runs/sft_split/adapter --steps 600 --lr 
 | Adapter layouts in the same sweep (SFT only) | split | q,v+MLP r2 98.33 / 99.11 (6 epochs 98.67 / 99.33); q,k,v,o+up,down r2 98.67 / 98.61; all seven modules r1 98.33 / 99.39 | see left | - | - | - | - |
 | hardx_s43 (GRPO from sft2_qkvo_r7_grpo1200_s43 on train_hard.csv: the 30 questions with any wrong sample out of 8, repeated 10x, A100) | split | 600 steps, lr 5e-5, split reward | 99.33% (train 99.44%) | - | - | 98% | - |
 | best_grpo_s44 / best_grpo_s45 (round-2 traces, warm start at lr 4e-4, then 1,200 GRPO steps, A100) | split | seeds 44 / 45; SFT only 98.33% / 96.67% | 98.67% / 98.33% (train 99.44% / 99.39%) | - | - | 98% / 96% | - |
+| r2_sft_s46 (SFT only, round-2 traces, lr 2e-4, seed 46, A100) | split | LoRA r=7 on q,k,v,o | 99.33% | 100% | 100% | 98% | - |
+| **r2_grpo1200_s46** (GRPO from r2_sft_s46, A100) | split | 1,200 steps, lr 5e-5, beta 0, G=8, T=1.0, `--reward split --repeat-hard 5`, seed 46 | **99.67%** (train 99.61%) | 100% | 100% | 99% | - |
 
 All runs use LoRA r=8 on q_proj, v_proj (540,672 params) on an RTX 5070 Ti unless the row says otherwise. Peak memory 1.2 to 1.4 GiB.
 
