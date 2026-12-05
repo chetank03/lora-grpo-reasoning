@@ -76,6 +76,7 @@ python baseline.py train --init-adapter runs/sft_split/adapter --steps 600 --lr 
 | Warm-start sweep on round-2 traces (SFT only, A100; validation / 1,800 training questions) | split | baseline sft2_qkvo_r7 99.33 / 99.33; lr 4e-4 99.33 / 99.44; 6 epochs 99.00 / 99.39; 6 epochs lr 1e-4 98.67 / 99.39; traces x10, 4 epochs 99.00 / 99.17; batch 8 99.00 / 99.28 | see left | - | - | - | - |
 | Adapter layouts in the same sweep (SFT only) | split | q,v+MLP r2 98.33 / 99.11 (6 epochs 98.67 / 99.33); q,k,v,o+up,down r2 98.67 / 98.61; all seven modules r1 98.33 / 99.39 | see left | - | - | - | - |
 | hardx_s43 (GRPO from sft2_qkvo_r7_grpo1200_s43 on train_hard.csv: the 30 questions with any wrong sample out of 8, repeated 10x, A100) | split | 600 steps, lr 5e-5, split reward | 99.33% (train 99.44%) | - | - | 98% | - |
+| best_grpo_s44 / best_grpo_s45 (round-2 traces, warm start at lr 4e-4, then 1,200 GRPO steps, A100) | split | seeds 44 / 45; SFT only 98.33% / 96.67% | 98.67% / 98.33% (train 99.44% / 99.39%) | - | - | 98% / 96% | - |
 
 All runs use LoRA r=8 on q_proj, v_proj (540,672 params) on an RTX 5070 Ti unless the row says otherwise. Peak memory 1.2 to 1.4 GiB.
 
