@@ -110,15 +110,16 @@ def sample(a):
     a.output.write_text(''.join(json.dumps(o)+'\n' for o in out))
     print(f'{sum(o["correct"] for o in out)}/{len(out)} samples correct; {len({o["id"] for o in out if o["correct"]})}/{len(rows)} questions with a correct sample')
 
-def gen(model,tok,exprs,prompt,batch=32):
-    """Greedy completions for a list of expressions (same generation settings as predict)."""
+def gen(model,tok,exprs,prompt,batch=32,temperature=0):
+    """Completions for a list of expressions: greedy (same settings as predict), or sampled when temperature > 0."""
     import torch
     out=[]
     for i in range(0,len(exprs),batch):
         prompts=[tok.apply_chat_template(messages(e,prompt),tokenize=False,add_generation_prompt=True) for e in exprs[i:i+batch]]
         inputs=tok(prompts,padding=True,add_special_tokens=False,return_tensors='pt').to('cuda')
         with torch.inference_mode():
-            ids=model.generate(**inputs,max_new_tokens=128,do_sample=False,pad_token_id=tok.pad_token_id,use_cache=True)
+            kw=dict(do_sample=True,temperature=temperature,top_p=1.0,top_k=None,repetition_penalty=1.0) if temperature>0 else dict(do_sample=False)
+            ids=model.generate(**inputs,max_new_tokens=128,pad_token_id=tok.pad_token_id,use_cache=True,**kw)
         out+=tok.batch_decode(ids[:,inputs['input_ids'].shape[1]:],skip_special_tokens=True)
     return out
 
@@ -134,29 +135,33 @@ def decompose(a):
     if a.adapter: model=PeftModel.from_pretrained(model,str(a.adapter))
     model.eval(); model.config.use_cache=True
     with open(a.data,newline='') as f: rows=list(csv.DictReader(f))
-    ask=lambda exprs:[parse_answer(t) for t in gen(model,tok,exprs,a.prompt)]
-    pat=r'(\d+) \* (\d)(\d) - (\d+)' if a.sub_split else TWO_DIGIT
+    pat=r'(\d+) \* (\d)(\d) - (\d+)' if (a.sub_split or a.cover_zero) else TWO_DIGIT
     hard=[(r,re.fullmatch(pat,r['expression']).groups()) for r in rows if re.fullmatch(pat,r['expression'])]
-    lines=[[] for _ in hard]; cur=[None]*len(hard); alive=[True]*len(hard)
-    def stage(exprs):  # {row index: sub-question}; appends "question = model answer" and returns the answers
-        idx=[i for i in exprs if alive[i]]; res=ask([exprs[i] for i in idx]); got={}
-        for i,v in zip(idx,res):
-            if v==INVALID: alive[i]=False
-            else: lines[i].append(f'{exprs[i]} = {v}'); got[i]=v
-        return got
-    two=[i for i,(_,(A,t,o,D)) in enumerate(hard) if o!='0']
-    r1=stage({i:f'{hard[i][1][0]} * {hard[i][1][1]}0' for i in range(len(hard))})  # A * B0 (the whole product when C is 0)
-    r2=stage({i:f'{hard[i][1][0]} * {hard[i][1][2]}' for i in two})
-    cur=dict(r1); cur.update(stage({i:f'{r1[i]} + {r2[i]}' for i in two if i in r1 and i in r2}))
-    for i in two:
-        if i not in r2: alive[i]=False
-    sub2=[i for i,(_,(A,t,o,D)) in enumerate(hard) if a.sub_split and len(D)==2 and D[1]!='0']
-    mid=stage({i:f'{cur[i]} - {hard[i][1][3][0]}0' for i in sub2 if alive[i]})
-    fin=stage({i:(f'{mid[i]} - {hard[i][1][3][1]}' if i in sub2 else f'{cur[i]} - {hard[i][1][3]}') for i in range(len(hard)) if alive[i] and (i in mid or i not in sub2)})
-    out=[]
-    for i,(r,_) in enumerate(hard):
-        if alive[i] and fin.get(i)==int(r['answer']):
-            out.append({'id':r['id'],'expression':r['expression'],'kind':'split','completion':'\n'.join(lines[i])+f'\nFINAL: {fin[i]}'})
+    def build(todo,temperature):  # one pass over the questions in todo; returns {row index: verified trace}
+        ask=lambda exprs:[parse_answer(t) for t in gen(model,tok,exprs,a.prompt,temperature=temperature)]
+        lines={i:[] for i in todo}; alive=set(todo)
+        def stage(exprs):  # {row index: sub-question}; appends "question = model answer" and returns the answers
+            idx=[i for i in exprs if i in alive]; res=ask([exprs[i] for i in idx]); got={}
+            for i,v in zip(idx,res):
+                if v==INVALID: alive.discard(i)
+                else: lines[i].append(f'{exprs[i]} = {v}'); got[i]=v
+            return got
+        two=[i for i in todo if hard[i][1][2]!='0']
+        r1=stage({i:f'{hard[i][1][0]} * {hard[i][1][1]}0' for i in todo})  # A * B0 (the whole product when C is 0)
+        r2=stage({i:f'{hard[i][1][0]} * {hard[i][1][2]}' for i in two})
+        cur=dict(r1); alive.difference_update(i for i in two if i not in r2)
+        cur.update(stage({i:f'{r1[i]} + {r2[i]}' for i in two if i in r1 and i in r2}))
+        sub2=[i for i in todo if a.sub_split and len(hard[i][1][3])==2 and hard[i][1][3][1]!='0']
+        mid=stage({i:f'{cur[i]} - {hard[i][1][3][0]}0' for i in sub2 if i in alive})
+        fin=stage({i:(f'{mid[i]} - {hard[i][1][3][1]}' if i in sub2 else f'{cur[i]} - {hard[i][1][3]}') for i in todo if i in alive and (i in mid or i not in sub2)})
+        return {i:'\n'.join(lines[i])+f'\nFINAL: {fin[i]}' for i in todo if i in alive and fin.get(i)==int(hard[i][0]['answer'])}
+    done=build(list(range(len(hard))),0); first=set(done)
+    for _ in range(a.retries):  # sampled retries for the questions whose greedy trace missed the label
+        todo=[i for i in range(len(hard)) if i not in done]
+        if not todo: break
+        done.update(build(todo,a.temperature))
+    out=[{'id':hard[i][0]['id'],'expression':hard[i][0]['expression'],'kind':'split','recovered':i not in first,'completion':done[i]} for i in sorted(done)]
+    print(f'greedy traces: {len(first)}/{len(hard)}; recovered by sampling: {len(done)-len(first)}')
     n_split=len(out)
     others=[r for r in rows if not re.fullmatch(pat,r['expression'])]
     for r,t in zip(others,gen(model,tok,[r['expression'] for r in others],a.prompt)):
@@ -178,6 +183,7 @@ def sft(a):
     print(f'Trainable parameters: {n:,}'); assert 0<n<=CAP
     data=[json.loads(l) for l in a.data.read_text().splitlines()]
     data+=[d for d in data if d['kind']=='split']*(a.repeat_split-1)
+    data+=[d for d in data if d.get('recovered')]*(a.repeat_recovered-1)
     a.output.mkdir(parents=True,exist_ok=True)
     (a.output/'config.json').write_text(json.dumps({k:str(v) for k,v in vars(a).items()},indent=2))
     tok.padding_side='right'
@@ -216,7 +222,8 @@ if __name__=='__main__':
     s.add_argument('--prompt',choices=['basic','steps','split','split2'],default='split'); s.add_argument('--match',default='.*',help='regex on the expression'); s.add_argument('--k',type=int,default=8)
     s.add_argument('--temperature',type=float,default=1.0); s.add_argument('--batch',type=int,default=16); s.add_argument('--seed',type=int,default=42)
     d=sub.add_parser('decompose'); d.add_argument('--data',type=Path,default=Path('train.csv')); d.add_argument('--adapter',type=Path); d.add_argument('--output',type=Path,required=True); d.add_argument('--prompt',choices=['basic','steps','split','split2'],default='split'); d.add_argument('--sub-split',action='store_true',help='also split the final subtraction into tens then ones, and cover A * B0 - D')
+    d.add_argument('--cover-zero',action='store_true',help='also write traces for A * B0 - D'); d.add_argument('--retries',type=int,default=0,help='sampled retries for questions whose greedy trace misses the label'); d.add_argument('--temperature',type=float,default=0.8)
     f=sub.add_parser('sft'); f.add_argument('--data',type=Path,required=True); f.add_argument('--output',type=Path,required=True); f.add_argument('--prompt',choices=['basic','steps','split','split2'],default='split')
     f.add_argument('--rank',type=int,default=8); f.add_argument('--alpha',type=float,default=0); f.add_argument('--targets',default='q_proj,v_proj'); f.add_argument('--lr',type=float,default=2e-4)
-    f.add_argument('--epochs',type=int,default=3); f.add_argument('--batch',type=int,default=16); f.add_argument('--repeat-split',type=int,default=1); f.add_argument('--seed',type=int,default=42)
+    f.add_argument('--epochs',type=int,default=3); f.add_argument('--batch',type=int,default=16); f.add_argument('--repeat-split',type=int,default=1); f.add_argument('--repeat-recovered',type=int,default=1,help='extra weight for traces recovered by sampling'); f.add_argument('--seed',type=int,default=42)
     a=p.parse_args(); {'train':train,'predict':predict,'sample':sample,'decompose':decompose,'sft':sft}[a.mode](a)
