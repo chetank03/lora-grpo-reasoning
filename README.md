@@ -86,6 +86,9 @@ python baseline.py train --init-adapter runs/sft_split/adapter --steps 600 --lr 
 | sharp_t13_g16 (same, temperature 1.3, G=16) | split | 600 steps, `--num-gen 16 --accum 16` | 99.33% (train 99.67%; sampled val 4779/4800) | - | - | 99% | - |
 | chunk_sft_s46 / chunk_sft_s42 (SFT only, two-digit chunk traces from `decompose --chunk`: 300/300 kept, `chunk` prompt, A100) | chunk | LoRA r=7 on q,k,v,o | 99.67% / 98.33% (train 99.50% / 99.94%; sampled val 4743 / 4709 of 4800) | - | - | 99% / 95% | - |
 | chunk_grpo1200_s42 (GRPO from chunk_sft_s42, A100) | chunk | 1,200 steps, `--reward chunk` | 97.67% | - | - | 93% | - |
+| sharp_t13_s43 / sharp_t13_s44 (the sharp_t13 stage with seeds 43 / 44, A100) | split | 1,200 steps at temperature 1.3 | 99.67% / 100.00% (train 99.72% / 99.61%; sampled val 4777 / 4760 of 4800) | - | - | 99% / 100% | - |
+| sharp2_t13 (a second temperature-1.3 stage, from sharp_t13, A100) | split | 1,200 steps at temperature 1.3, seed 43 | 99.67% (sampled val 4769/4800) | - | - | 99% | - |
+| chunk_grpo1200_s46 (GRPO from chunk_sft_s46, A100) | chunk | 1,200 steps, `--reward chunk` | 99.33% (train 99.89%; sampled val 4730/4800) | - | - | 98% | - |
 
 All runs use LoRA r=8 on q_proj, v_proj (540,672 params) on an RTX 5070 Ti unless the row says otherwise. Peak memory 1.2 to 1.4 GiB.
 
