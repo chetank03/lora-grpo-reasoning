@@ -81,8 +81,15 @@ python baseline.py train --init-adapter runs/sft_split/adapter --steps 600 --lr 
 | **r2_grpo1200_s46** (GRPO from r2_sft_s46, A100) | split | 1,200 steps, lr 5e-5, beta 0, G=8, T=1.0, `--reward split --repeat-hard 5`, seed 46 | **99.67%** (train 99.61%) | 100% | 100% | 99% | - |
 | Round-4 traces (`decompose --cover-zero --retries 30`, written by r2_grpo1200_s46: 289 greedy + 5 recovered of 300), SFT only, A100 | split | seeds 46 / 43 / 42, `--repeat-recovered 3` | 99.33% / 96.67% / 99.33% (train 99.78% / 99.00% / 99.83%) | - | - | 99% / 92% / 98% | - |
 | r4_grpo1200_s46 / _s43 / _s42 (GRPO from the row above, A100) | split | 1,200 steps, same GRPO settings | 99.33% / 96.67% / 98.67% (train 99.72% / 99.39% / 99.89%) | - | - | 98% / 93% / 97% | - |
+| **sharp_t13** (GRPO from r2_grpo1200_s46 at sampling temperature 1.3, A100) | split | 1,200 steps, lr 5e-5, beta 0, G=8, `--reward split --repeat-hard 5` | **100.00%** (train 99.67%; sampled val 4787/4800) | 100% | 100% | 100% | 88.9 min |
+| sharp_t16 (same, temperature 1.6) | split | 1,200 steps | 99.67% (train 99.67%; sampled val 4783/4800) | - | - | 99% | - |
+| sharp_t13_g16 (same, temperature 1.3, G=16) | split | 600 steps, `--num-gen 16 --accum 16` | 99.33% (train 99.67%; sampled val 4779/4800) | - | - | 99% | - |
+| chunk_sft_s46 / chunk_sft_s42 (SFT only, two-digit chunk traces from `decompose --chunk`: 300/300 kept, `chunk` prompt, A100) | chunk | LoRA r=7 on q,k,v,o | 99.67% / 98.33% (train 99.50% / 99.94%; sampled val 4743 / 4709 of 4800) | - | - | 99% / 95% | - |
+| chunk_grpo1200_s42 (GRPO from chunk_sft_s42, A100) | chunk | 1,200 steps, `--reward chunk` | 97.67% | - | - | 93% | - |
 
 All runs use LoRA r=8 on q_proj, v_proj (540,672 params) on an RTX 5070 Ti unless the row says otherwise. Peak memory 1.2 to 1.4 GiB.
+
+Sampled validation: 16 sampled completions per validation question at temperature 1.0 (`baseline.py sample --data validation.csv --k 16`), 4,800 in total; r2_grpo1200_s46 scores 4777/4800. It separates models that tie on greedy accuracy.
 
 Greedy decoding with `--rep-penalty 1.0` gave identical validation accuracy to the model default (1.1) for all five final adapters.
 Accuracy on the 1,800 training questions: about 99.2% for the round-2 models (sft2_qkvo_r7_grpo 99.22%, sft2_qkvo_r7_grpo1200_s43 99.17%, sft_qkvo_r7_grpo1200 99.22%), 98.83% / 99.06% for sub_qkvo_r7_grpo / _s43. Most remaining errors are the final four-digit minus two-digit subtraction. The round-4 traces raise accuracy on the training questions (more of them now have a trace) but not on validation, so that gain is memorisation, not a better subtraction step.
