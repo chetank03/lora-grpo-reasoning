@@ -6,7 +6,7 @@ Built on the course starter kit (first commit is the kit unmodified; see `STARTE
 ## Layout
 | File | What |
 |---|---|
-| `baseline.py` | Training (`train`) and inference (`predict`). Defaults reproduce the starter baseline. |
+| `baseline.py` | Training (`train`), inference (`predict`), sampled scoring (`sample`), self-generated traces (`decompose`), warm start (`sft`), weight averaging (`average`). Defaults reproduce the starter baseline. |
 | `reward.py` | Fixed answer parser + rewards (`basic` = starter, `shaped` = partial credit). |
 | `baseline_fall26.ipynb` | Starter Colab notebook. |
 | `train.csv`, `validation.csv`, `test.csv` | Course data. |
@@ -35,7 +35,7 @@ Every training run writes `config.json` (all args incl. seed), `history.json` (T
 Single greedy completion, at most 128 new tokens, fixed prompt (`reward.messages`) and parser (`reward.parse_answer`); prompt never sees row id or difficulty.
 
 ## Training flags
-`--rank --alpha --targets` (LoRA), `--lr --steps --seed`, `--num-gen` (group size G), `--accum` (completions per step = 2*accum), `--temperature --beta` (KL), `--max-completion`, `--reward basic|shaped|format|split|chunk`, `--repeat-hard N` (reweight toward `A * BC - D`), `--curriculum` (easy to hard, no shuffle), `--prompt basic|steps|split|split2|chunk` (prediction reuses the training prompt from the run config).
+`--rank --alpha --targets` (LoRA), `--lr --steps --seed`, `--num-gen` (group size G), `--accum` (completions per step = 2*accum), `--temperature --beta` (KL), `--max-completion`, `--reward basic|shaped|format|split|chunk`, `--repeat-hard N` (reweight toward `A * BC - D`), `--curriculum` (easy to hard, no shuffle), `--prompt basic|steps|split|split2|chunk|borrow` (prediction reuses the training prompt from the run config). `decompose --order2` writes practice traces in a second order (A * B0, minus D, plus A * C) for the `order2` prompt; `sft --extra FILE --repeat-extra N` adds them to the warm start.
 
 ## SFT warm start (optional stage)
 ```bash
@@ -47,6 +47,17 @@ python baseline.py sft --data results/sft_traces.jsonl --repeat-split 5 --output
 # 3. GRPO from the warm start
 python baseline.py train --init-adapter runs/sft_split/adapter --steps 600 --lr 5e-5 --beta 0 --num-gen 8 --temperature 1.0 --max-completion 128 --prompt split --reward split --repeat-hard 5 --output runs/sft_grpo
 ```
+
+## Temperature-1.3 stage and weight average (avg5_t13)
+```bash
+# 4. More GRPO from the best GRPO model at sampling temperature 1.3 (seeds 42, 43, 44; the same with --temperature 1.6,
+#    and with --steps 600 --num-gen 16 --accum 16, give sharp_t16 and sharp_t13_g16)
+python baseline.py train --init-adapter runs/r2_grpo1200_s46/adapter --steps 1200 --lr 5e-5 --beta 0 --num-gen 8 --temperature 1.3 --max-completion 128 --prompt split --reward split --repeat-hard 5 --seed 43 --output runs/sharp_t13_s43
+# 5. Average the LoRA weights of adapters fine-tuned from the same adapter: one adapter of the same size (946,176 params)
+python baseline.py average --runs runs/sharp_t13 runs/sharp_t13_s43 runs/sharp_t13_s44 runs/sharp_t16 runs/sharp_t13_g16 --output runs/avg5_t13
+python baseline.py predict --adapter runs/avg5_t13/adapter --data test.csv --max-new-tokens 128 --output submission_avg5_t13.csv
+```
+Inference is unchanged: one adapter, one greedy completion per question. The average is taken over training runs, not over predictions.
 
 ## Results (validation, n=300; RTX 5070 Ti, seed 42)
 | Run | Prompt | Settings | All | Easy | Medium | Hard | Train time |
@@ -89,6 +100,16 @@ python baseline.py train --init-adapter runs/sft_split/adapter --steps 600 --lr 
 | sharp_t13_s43 / sharp_t13_s44 (the sharp_t13 stage with seeds 43 / 44, A100) | split | 1,200 steps at temperature 1.3 | 99.67% / 100.00% (train 99.72% / 99.61%; sampled val 4777 / 4760 of 4800) | - | - | 99% / 100% | - |
 | sharp2_t13 (a second temperature-1.3 stage, from sharp_t13, A100) | split | 1,200 steps at temperature 1.3, seed 43 | 99.67% (sampled val 4769/4800) | - | - | 99% | - |
 | chunk_grpo1200_s46 (GRPO from chunk_sft_s46, A100) | chunk | 1,200 steps, `--reward chunk` | 99.33% (train 99.89%; sampled val 4730/4800) | - | - | 98% | - |
+| bor_sft_s46 / bor_sft_s43 (SFT only, round-2 traces, `borrow` prompt: the second worked example has a carry and a borrow, A100) | borrow | LoRA r=7 on q,k,v,o, seeds 46 / 43 | 99.33% / 99.33% | - | - | 98% / 98% | - |
+| bor_grpo1200_s46 / _s43 (GRPO from the row above, A100) | borrow | 1,200 steps, same GRPO settings | 99.00% / 99.33% (train 99.50% / 99.61%; sampled val 4737 / 4755 of 4800) | - | - | 97% / 98% | - |
+| r2_sft_s47 / r2_sft_s48 (SFT only, round-2 traces, two more seeds, A100) | split | LoRA r=7 on q,k,v,o | 98.67% / 99.00% | - | - | 96% / 97% | - |
+| r2_grpo1200_s47 / _s48 (GRPO from the row above, A100) | split | 1,200 steps, same GRPO settings | 99.00% / 98.67% (train 99.44% / 99.61%; sampled val 4727 / 4734) | - | - | 97% / 96% | - |
+| sharp_t13_s45 / _s46 / _s47 / _s48 (four more seeds of the temperature-1.3 stage, A100) | split | 1,200 steps at temperature 1.3 | 99.33% / 99.33% / 100.00% / 99.33% (train 99.67% / 99.61% / 99.67% / 99.78%; sampled val 4765 / 4766 / 4771 / 4766) | - | - | 98% / 98% / 100% / 98% | - |
+| **avg5_t13** (`average` of sharp_t13, sharp_t13_s43, sharp_t13_s44, sharp_t16, sharp_t13_g16: one adapter, 946,176 params) | split | weight average, no further training | **100.00%** (train 99.78%; sampled val 4788) | 100% | 100% | 100% | - |
+| avg3_t13 / avg7_t13 / avg9_t13 (`average` of the three temperature-1.3 seeds 42-44 / all seven seeds / the seven plus sharp_t16 and sharp_t13_g16) | split | weight average | 100.00% each (train 99.78% each; sampled val 4791 / 4781 / 4785) | - | - | 100% | - |
+| o2_sft_s46 / _s43 (SFT only: round-2 traces plus 289 practice traces from `decompose --order2`, repeated 3x, A100) | split (practice traces: order2) | LoRA r=7 on q,k,v,o | 99.33% / 99.33% | - | - | 98% / 98% | - |
+| o2_grpo1200_s46 / _s43 (GRPO from the row above, A100) | split | 1,200 steps, same GRPO settings | 99.33% / 99.33% (train 99.56% / 99.61%; sampled val 4757 / 4755) | - | - | 98% / 98% | - |
+| o2_sharp_s43 / _s44 / _s45 (temperature-1.3 stage from o2_grpo1200_s46) and o2_avg3 (their `average`) | split | 1,200 steps at temperature 1.3 | 99.33% / 99.33% / 99.67%, average 99.67% (train 99.72% / 99.61% / 99.78%, average 99.83%; sampled val 4743 / 4763 / 4771, average 4771) | - | - | 99% / 98% / 99%, average 99% | - |
 
 All runs use LoRA r=8 on q_proj, v_proj (540,672 params) on an RTX 5070 Ti unless the row says otherwise. Peak memory 1.2 to 1.4 GiB.
 
@@ -96,3 +117,6 @@ Sampled validation: 16 sampled completions per validation question at temperatur
 
 Greedy decoding with `--rep-penalty 1.0` gave identical validation accuracy to the model default (1.1) for all five final adapters.
 Accuracy on the 1,800 training questions: about 99.2% for the round-2 models (sft2_qkvo_r7_grpo 99.22%, sft2_qkvo_r7_grpo1200_s43 99.17%, sft_qkvo_r7_grpo1200 99.22%), 98.83% / 99.06% for sub_qkvo_r7_grpo / _s43. Most remaining errors are the final four-digit minus two-digit subtraction. The round-4 traces raise accuracy on the training questions (more of them now have a trace) but not on validation, so that gain is memorisation, not a better subtraction step.
+
+Weight averaging: the temperature-1.3 runs all start from r2_grpo1200_s46, so their LoRA weights can be averaged. Every average (3, 5, 7 or 9 adapters) scores 100% on validation and 4781 to 4791 on sampled validation, against 4760 to 4787 for the single runs; more than three adapters gives no further gain.
+Negative results from the last sessions: a worked example with a carry and a borrow in the prompt (`borrow`) and extra subtraction practice from a second ordering of the steps (`order2`) both leave validation and sampled validation at or below the plain round-2 recipe, and two more seeds of that recipe (47, 48) score below seed 46.

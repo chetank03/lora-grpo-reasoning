@@ -135,7 +135,7 @@ def decompose(a):
     if a.adapter: model=PeftModel.from_pretrained(model,str(a.adapter))
     model.eval(); model.config.use_cache=True
     with open(a.data,newline='') as f: rows=list(csv.DictReader(f))
-    pat=r'(\d+) \* (\d)(\d) - (\d+)' if (a.sub_split or a.cover_zero or a.chunk) else TWO_DIGIT
+    pat=r'(\d+) \* (\d)(\d) - (\d+)' if (a.sub_split or a.cover_zero or a.chunk or a.order2) else TWO_DIGIT
     hard=[(r,re.fullmatch(pat,r['expression']).groups()) for r in rows if re.fullmatch(pat,r['expression'])]
     def build(todo,temperature):  # one pass over the questions in todo; returns {row index: verified trace}
         ask=lambda exprs:[parse_answer(t) for t in gen(model,tok,exprs,a.prompt,temperature=temperature)]
@@ -148,6 +148,11 @@ def decompose(a):
             return got
         two=[i for i in todo if hard[i][1][2]!='0']
         r1=stage({i:f'{hard[i][1][0]} * {hard[i][1][1]}0' for i in todo})  # A * B0 (the whole product when C is 0)
+        if a.order2:  # practice ordering: A * B0, minus D, then plus A * C (still checked against the training label)
+            y=stage({i:f'{r1[i]} - {hard[i][1][3]}' for i in todo if i in r1})
+            z=stage({i:f'{hard[i][1][0]} * {hard[i][1][2]}' for i in two if y.get(i,-1)>=0})
+            fin={i:v for i,v in y.items() if i not in two}; fin.update(stage({i:f'{y[i]} + {z[i]}' for i in z}))
+            return {i:'\n'.join(lines[i])+f'\nFINAL: {fin[i]}' for i in fin if i in alive and fin[i]==int(hard[i][0]['answer'])}
         r2=stage({i:f'{hard[i][1][0]} * {hard[i][1][2]}' for i in two})
         cur=dict(r1); alive.difference_update(i for i in two if i not in r2)
         cur.update(stage({i:f'{r1[i]} + {r2[i]}' for i in two if i in r1 and i in r2}))
@@ -202,11 +207,11 @@ def decompose(a):
         todo=[i for i in range(len(hard)) if i not in done]
         if not todo: break
         done.update(build(todo,a.temperature))
-    out=[{'id':hard[i][0]['id'],'expression':hard[i][0]['expression'],'kind':'split','recovered':i not in first,'completion':done[i]} for i in sorted(done)]
+    out=[{'id':hard[i][0]['id'],'expression':hard[i][0]['expression'],'kind':'order2' if a.order2 else 'split','recovered':i not in first,'completion':done[i],**({'prompt':'order2'} if a.order2 else {})} for i in sorted(done)]
     print(f'greedy traces: {len(first)}/{len(hard)}; recovered by sampling: {len(done)-len(first)}')
     if tok is not None and out: print('longest trace in tokens:',max(len(tok(o['completion'],add_special_tokens=False)['input_ids']) for o in out))
     n_split=len(out)
-    others=[r for r in rows if not re.fullmatch(pat,r['expression'])]
+    others=[] if a.order2 else [r for r in rows if not re.fullmatch(pat,r['expression'])]
     for r,t in zip(others,gen(model,tok,[r['expression'] for r in others],a.prompt)):
         if parse_answer(t)==int(r['answer']): out.append({'id':r['id'],'expression':r['expression'],'kind':'own','completion':t.strip()})
     a.output.parent.mkdir(parents=True,exist_ok=True)
@@ -227,11 +232,12 @@ def sft(a):
     data=[json.loads(l) for l in a.data.read_text().splitlines()]
     data+=[d for d in data if d['kind']=='split']*(a.repeat_split-1)
     data+=[d for d in data if d.get('recovered')]*(a.repeat_recovered-1)
+    if a.extra: data+=[json.loads(l) for l in a.extra.read_text().splitlines()]*a.repeat_extra  # practice traces (own prompt)
     a.output.mkdir(parents=True,exist_ok=True)
     (a.output/'config.json').write_text(json.dumps({k:str(v) for k,v in vars(a).items()},indent=2))
     tok.padding_side='right'
     def encode(batch):
-        P=[tok.apply_chat_template(messages(d['expression'],a.prompt),tokenize=False,add_generation_prompt=True) for d in batch]
+        P=[tok.apply_chat_template(messages(d['expression'],d.get('prompt',a.prompt)),tokenize=False,add_generation_prompt=True) for d in batch]
         x=tok([p+d['completion']+'<|im_end|>' for p,d in zip(P,batch)],padding=True,add_special_tokens=False,return_tensors='pt').to('cuda')
         labels=x['input_ids'].clone(); labels[x['attention_mask']==0]=-100
         for i,p in enumerate(P): labels[i,:len(tok(p,add_special_tokens=False)['input_ids'])]=-100
@@ -251,22 +257,38 @@ def sft(a):
     stats={'trainable_parameters':n,'seconds':time.monotonic()-start,'peak_allocated_gib':torch.cuda.max_memory_allocated()/2**30,'gpu':torch.cuda.get_device_name(),'examples':len(data),'epochs':a.epochs,'seed':a.seed}
     (a.output/'stats.json').write_text(json.dumps(stats,indent=2)); print(stats)
 
+def average(a):
+    """Average the LoRA weights of adapters that were fine-tuned from the same starting adapter. The result is one
+    adapter of the same size, used like any other (single greedy completion at inference)."""
+    import shutil
+    from safetensors.torch import load_file, save_file
+    sd=[load_file(str(r/'adapter'/'adapter_model.safetensors')) for r in a.runs]
+    assert all(s.keys()==sd[0].keys() for s in sd)
+    avg={k:(sum(s[k].float() for s in sd)/len(sd)).to(sd[0][k].dtype) for k in sd[0]}
+    n=sum(v.numel() for v in avg.values()); assert 0<n<=CAP
+    shutil.copytree(a.runs[0]/'adapter',a.output/'adapter',dirs_exist_ok=True)
+    save_file(avg,str(a.output/'adapter'/'adapter_model.safetensors'))
+    cfg=json.loads((a.runs[0]/'config.json').read_text()); cfg['averaged_from']=[str(r) for r in a.runs]
+    (a.output/'config.json').write_text(json.dumps(cfg,indent=2))
+    print(f'averaged {len(sd)} adapters ({n:,} parameters) -> {a.output}')
+
 if __name__=='__main__':
     p=argparse.ArgumentParser(); sub=p.add_subparsers(dest='mode',required=True)
     t=sub.add_parser('train'); t.add_argument('--data',type=Path,default=Path('train.csv')); t.add_argument('--output',type=Path,default=Path('run')); t.add_argument('--steps',type=int,default=150); t.add_argument('--rank',type=int,default=8); t.add_argument('--lr',type=float,default=2e-5); t.add_argument('--seed',type=int,default=42)
     t.add_argument('--alpha',type=float,default=0,help='LoRA alpha (0 = 2*rank)'); t.add_argument('--targets',default='q_proj,v_proj')
     t.add_argument('--num-gen',type=int,default=4); t.add_argument('--accum',type=int,default=4); t.add_argument('--temperature',type=float,default=0.9)
     t.add_argument('--beta',type=float,default=0.02); t.add_argument('--max-completion',type=int,default=64)
-    t.add_argument('--reward',choices=['basic','shaped','format','split','chunk'],default='basic'); t.add_argument('--curriculum',action='store_true'); t.add_argument('--init-adapter',type=Path,help='start GRPO from this adapter (SFT warm start)'); t.add_argument('--repeat-hard',type=int,default=1,help='times each A * BC - D question appears'); t.add_argument('--prompt',choices=['basic','steps','split','split2','chunk'],default='basic')
+    t.add_argument('--reward',choices=['basic','shaped','format','split','chunk'],default='basic'); t.add_argument('--curriculum',action='store_true'); t.add_argument('--init-adapter',type=Path,help='start GRPO from this adapter (SFT warm start)'); t.add_argument('--repeat-hard',type=int,default=1,help='times each A * BC - D question appears'); t.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2'],default='basic')
     e=sub.add_parser('predict'); e.add_argument('--data',type=Path,default=Path('validation.csv')); e.add_argument('--adapter',type=Path); e.add_argument('--output',type=Path,default=Path('predictions.csv')); e.add_argument('--batch',type=int,default=8); e.add_argument('--limit',type=int,default=0)
-    e.add_argument('--max-new-tokens',type=int,default=64,choices=range(1,129),metavar='1..128'); e.add_argument('--prompt',choices=['basic','steps','split','split2','chunk'],help='default: from the adapter run config')
+    e.add_argument('--max-new-tokens',type=int,default=64,choices=range(1,129),metavar='1..128'); e.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2'],help='default: from the adapter run config')
     e.add_argument('--rep-penalty',type=float,default=None,help='default: model generation_config value; training samples with 1.0')
     s=sub.add_parser('sample'); s.add_argument('--data',type=Path,default=Path('train.csv')); s.add_argument('--adapter',type=Path); s.add_argument('--output',type=Path,required=True)
-    s.add_argument('--prompt',choices=['basic','steps','split','split2','chunk'],default='split'); s.add_argument('--match',default='.*',help='regex on the expression'); s.add_argument('--k',type=int,default=8)
+    s.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2'],default='split'); s.add_argument('--match',default='.*',help='regex on the expression'); s.add_argument('--k',type=int,default=8)
     s.add_argument('--temperature',type=float,default=1.0); s.add_argument('--batch',type=int,default=16); s.add_argument('--seed',type=int,default=42)
-    d=sub.add_parser('decompose'); d.add_argument('--data',type=Path,default=Path('train.csv')); d.add_argument('--adapter',type=Path); d.add_argument('--output',type=Path,required=True); d.add_argument('--prompt',choices=['basic','steps','split','split2','chunk'],default='split'); d.add_argument('--sub-split',action='store_true',help='also split the final subtraction into tens then ones, and cover A * B0 - D')
-    d.add_argument('--cover-zero',action='store_true',help='also write traces for A * B0 - D'); d.add_argument('--chunk',action='store_true',help='write the sum and the difference in two-digit chunks (train on these with --prompt chunk)'); d.add_argument('--retries',type=int,default=0,help='sampled retries for questions whose greedy trace misses the label'); d.add_argument('--temperature',type=float,default=0.8)
-    f=sub.add_parser('sft'); f.add_argument('--data',type=Path,required=True); f.add_argument('--output',type=Path,required=True); f.add_argument('--prompt',choices=['basic','steps','split','split2','chunk'],default='split')
+    d=sub.add_parser('decompose'); d.add_argument('--data',type=Path,default=Path('train.csv')); d.add_argument('--adapter',type=Path); d.add_argument('--output',type=Path,required=True); d.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2'],default='split'); d.add_argument('--sub-split',action='store_true',help='also split the final subtraction into tens then ones, and cover A * B0 - D')
+    d.add_argument('--cover-zero',action='store_true',help='also write traces for A * B0 - D'); d.add_argument('--chunk',action='store_true',help='write the sum and the difference in two-digit chunks (train on these with --prompt chunk)'); d.add_argument('--order2',action='store_true',help='practice traces in a second order (A * B0, minus D, plus A * C) for the order2 prompt; use with sft --extra'); d.add_argument('--retries',type=int,default=0,help='sampled retries for questions whose greedy trace misses the label'); d.add_argument('--temperature',type=float,default=0.8)
+    f=sub.add_parser('sft'); f.add_argument('--data',type=Path,required=True); f.add_argument('--output',type=Path,required=True); f.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2'],default='split')
     f.add_argument('--rank',type=int,default=8); f.add_argument('--alpha',type=float,default=0); f.add_argument('--targets',default='q_proj,v_proj'); f.add_argument('--lr',type=float,default=2e-4)
-    f.add_argument('--epochs',type=int,default=3); f.add_argument('--batch',type=int,default=16); f.add_argument('--repeat-split',type=int,default=1); f.add_argument('--repeat-recovered',type=int,default=1,help='extra weight for traces recovered by sampling'); f.add_argument('--seed',type=int,default=42)
-    a=p.parse_args(); {'train':train,'predict':predict,'sample':sample,'decompose':decompose,'sft':sft}[a.mode](a)
+    f.add_argument('--epochs',type=int,default=3); f.add_argument('--batch',type=int,default=16); f.add_argument('--repeat-split',type=int,default=1); f.add_argument('--extra',type=Path,help='practice traces from decompose --order2'); f.add_argument('--repeat-extra',type=int,default=1); f.add_argument('--repeat-recovered',type=int,default=1,help='extra weight for traces recovered by sampling'); f.add_argument('--seed',type=int,default=42)
+    v=sub.add_parser('average'); v.add_argument('--runs',type=Path,nargs='+',required=True,help='run folders fine-tuned from the same adapter'); v.add_argument('--output',type=Path,required=True)
+    a=p.parse_args(); {'train':train,'predict':predict,'sample':sample,'decompose':decompose,'sft':sft,'average':average}[a.mode](a)
