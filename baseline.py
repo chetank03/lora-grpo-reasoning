@@ -135,7 +135,7 @@ def decompose(a):
     if a.adapter: model=PeftModel.from_pretrained(model,str(a.adapter))
     model.eval(); model.config.use_cache=True
     with open(a.data,newline='') as f: rows=list(csv.DictReader(f))
-    pat=r'(\d+) \* (\d)(\d) - (\d+)' if (a.sub_split or a.cover_zero or a.chunk or a.order2) else TWO_DIGIT
+    pat=r'(\d+) \* (\d)(\d) - (\d+)' if (a.sub_split or a.cover_zero or a.chunk or a.order2 or a.vote) else TWO_DIGIT
     hard=[(r,re.fullmatch(pat,r['expression']).groups()) for r in rows if re.fullmatch(pat,r['expression'])]
     def build(todo,temperature):  # one pass over the questions in todo; returns {row index: verified trace}
         ask=lambda exprs:[parse_answer(t) for t in gen(model,tok,exprs,a.prompt,temperature=temperature)]
@@ -201,14 +201,49 @@ def decompose(a):
             fin=str(int(head+str(d[i]).zfill(2))); lines[i].append(f'{R[i]} - {D[i]} = {fin}')
             if int(fin)==int(hard[i][0]['answer']): out[i]='\n'.join(lines[i])+f'\nFINAL: {fin}'
         return out
+    tally={}; mixed={}
+    def build_vote(todo,temperature):
+        # Three routes to the same answer, sharing the two products: (1) add the parts, then subtract D; (2) subtract D
+        # from the tens part, then add the ones part; (3) combine the ones part with D first. Each route is one line.
+        # A trace is kept when all three routes reach the training label (A * B0 - D has one route: two lines).
+        # Traces where exactly one route misses are collected too (mixed): they show that the routes are worked
+        # independently and that FINAL is the value two routes agree on; the missed line is not learned (see sft).
+        def ask(exprs):
+            keys=list(exprs); res=[parse_answer(t) for t in gen(model,tok,[exprs[k] for k in keys],a.prompt,temperature=temperature)]
+            return {k:v for k,v in zip(keys,res) if v!=INVALID and v>=0}
+        A,B,C,D=[lambda i,k=k:hard[i][1][k] for k in range(4)]
+        two=[i for i in todo if C(i)!='0']
+        x=ask({i:f'{A(i)} * {B(i)}0' for i in two}); y=ask({i:f'{A(i)} * {C(i)}' for i in x})
+        P=ask({i:f'{x[i]} + {y[i]}' for i in y}); L1=ask({i:f'{P[i]} - {D(i)}' for i in P})
+        q=ask({i:f'{x[i]} - {D(i)}' for i in y}); L2=ask({i:f'{q[i]} + {y[i]}' for i in q})
+        up={i for i in y if y[i]>=int(D(i))}  # which way round the ones part and D are combined
+        r=ask({i:(f'{y[i]} - {D(i)}' if i in up else f'{D(i)} - {y[i]}') for i in y})
+        L3=ask({i:(f'{x[i]} + {r[i]}' if i in up else f'{x[i]} - {r[i]}') for i in r})
+        out={}
+        z=ask({i:f'{A(i)} * {B(i)}0' for i in todo if i not in two}); zl=ask({i:f'{z[i]} - {D(i)}' for i in z})
+        for i in zl:
+            if zl[i]==int(hard[i][0]['answer']): out[i]=f'{A(i)} * {B(i)}0 = {z[i]}\n{z[i]} - {D(i)} = {zl[i]}\nFINAL: {zl[i]}'
+        for i in two:
+            label=int(hard[i][0]['answer']); hits=[L.get(i)==label for L in (L1,L2,L3)]
+            if temperature==0: tally[i]=hits
+            if i in L1 and i in L2 and i in L3 and sum(hits)>=2:
+                third=f'{y[i]} - {D(i)} = {r[i]} + {x[i]} = {L3[i]}' if i in up else f'{D(i)} - {y[i]} = {r[i]}, {x[i]} - {r[i]} = {L3[i]}'
+                t='\n'.join([f'{A(i)} * {B(i)}0 = {x[i]}',f'{A(i)} * {C(i)} = {y[i]}',f'{x[i]} + {y[i]} = {P[i]} - {D(i)} = {L1[i]}',f'{x[i]} - {D(i)} = {q[i]} + {y[i]} = {L2[i]}',third])+f'\nFINAL: {label}'
+                if all(hits): out[i]=t
+                elif len(mixed.setdefault(i,{}))<a.vote_mixed: mixed[i][t]=2+hits.index(False)  # line number of the route that missed
+        return out
     if a.chunk: build=build_chunk
+    if a.vote: build=build_vote
     done=build(list(range(len(hard))),0); first=set(done)
     for _ in range(a.retries):  # sampled retries for the questions whose greedy trace missed the label
         todo=[i for i in range(len(hard)) if i not in done]
         if not todo: break
         done.update(build(todo,a.temperature))
-    out=[{'id':hard[i][0]['id'],'expression':hard[i][0]['expression'],'kind':'order2' if a.order2 else 'split','recovered':i not in first,'completion':done[i],**({'prompt':'order2'} if a.order2 else {})} for i in sorted(done)]
-    print(f'greedy traces: {len(first)}/{len(hard)}; recovered by sampling: {len(done)-len(first)}')
+    for _ in range(a.vote_passes if a.vote else 0): build(list(range(len(hard))),a.temperature)  # sampled passes that only collect mixed traces
+    out=[{'id':hard[i][0]['id'],'expression':hard[i][0]['expression'],'kind':'order2' if a.order2 else 'vote' if a.vote else 'split','recovered':i not in first,'completion':done[i],**({'prompt':'order2'} if a.order2 else {})} for i in sorted(done)]
+    out+=[{'id':hard[i][0]['id'],'expression':hard[i][0]['expression'],'kind':'vote','recovered':False,'completion':t,'wrong':w} for i in sorted(mixed) for t,w in mixed[i].items()]
+    print(f'greedy traces: {len(first)}/{len(hard)}; recovered by sampling: {len(done)-len(first)}'+(f'; mixed traces (one route misses): {sum(len(m) for m in mixed.values())}' if a.vote else ''))
+    if tally: print('routes right at greedy (1, 2, 3):',[sum(h[k] for h in tally.values()) for k in range(3)],'of',len(tally),'| at least two right:',sum(sum(h)>=2 for h in tally.values()),'| all three:',sum(all(h) for h in tally.values()),'| none:',sum(not any(h) for h in tally.values()))
     if tok is not None and out: print('longest trace in tokens:',max(len(tok(o['completion'],add_special_tokens=False)['input_ids']) for o in out))
     n_split=len(out)
     others=[] if a.order2 else [r for r in rows if not re.fullmatch(pat,r['expression'])]
@@ -230,7 +265,7 @@ def sft(a):
     n=sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f'Trainable parameters: {n:,}'); assert 0<n<=CAP
     data=[json.loads(l) for l in a.data.read_text().splitlines()]
-    data+=[d for d in data if d['kind']=='split']*(a.repeat_split-1)
+    data+=[d for d in data if d['kind'] in ('split','vote')]*(a.repeat_split-1)
     data+=[d for d in data if d.get('recovered')]*(a.repeat_recovered-1)
     if a.extra: data+=[json.loads(l) for l in a.extra.read_text().splitlines()]*a.repeat_extra  # practice traces (own prompt)
     a.output.mkdir(parents=True,exist_ok=True)
@@ -238,9 +273,13 @@ def sft(a):
     tok.padding_side='right'
     def encode(batch):
         P=[tok.apply_chat_template(messages(d['expression'],d.get('prompt',a.prompt)),tokenize=False,add_generation_prompt=True) for d in batch]
-        x=tok([p+d['completion']+'<|im_end|>' for p,d in zip(P,batch)],padding=True,add_special_tokens=False,return_tensors='pt').to('cuda')
+        x=tok([p+d['completion']+'<|im_end|>' for p,d in zip(P,batch)],padding=True,add_special_tokens=False,return_tensors='pt',return_offsets_mapping=True); off=x.pop('offset_mapping'); x=x.to('cuda')
         labels=x['input_ids'].clone(); labels[x['attention_mask']==0]=-100
-        for i,p in enumerate(P): labels[i,:len(tok(p,add_special_tokens=False)['input_ids'])]=-100
+        for i,(p,d) in enumerate(zip(P,batch)):
+            labels[i,:len(tok(p,add_special_tokens=False)['input_ids'])]=-100
+            if 'wrong' in d:  # a route line that missed the label stays as context but is not a training target
+                ls=d['completion'].split('\n'); s=len(p)+sum(len(l)+1 for l in ls[:d['wrong']]); e=s+len(ls[d['wrong']])
+                labels[i,((off[i,:,0]<e)&(off[i,:,1]>s)).to(labels.device)]=-100
         return x,labels
     opt=torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],lr=a.lr)
     rng=random.Random(a.seed); model.train(); step=0; start=time.monotonic(); torch.cuda.reset_peak_memory_stats()
@@ -278,16 +317,16 @@ if __name__=='__main__':
     t.add_argument('--alpha',type=float,default=0,help='LoRA alpha (0 = 2*rank)'); t.add_argument('--targets',default='q_proj,v_proj')
     t.add_argument('--num-gen',type=int,default=4); t.add_argument('--accum',type=int,default=4); t.add_argument('--temperature',type=float,default=0.9)
     t.add_argument('--beta',type=float,default=0.02); t.add_argument('--max-completion',type=int,default=64)
-    t.add_argument('--reward',choices=['basic','shaped','format','split','chunk'],default='basic'); t.add_argument('--curriculum',action='store_true'); t.add_argument('--init-adapter',type=Path,help='start GRPO from this adapter (SFT warm start)'); t.add_argument('--repeat-hard',type=int,default=1,help='times each A * BC - D question appears'); t.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2'],default='basic')
+    t.add_argument('--reward',choices=['basic','shaped','format','split','chunk'],default='basic'); t.add_argument('--curriculum',action='store_true'); t.add_argument('--init-adapter',type=Path,help='start GRPO from this adapter (SFT warm start)'); t.add_argument('--repeat-hard',type=int,default=1,help='times each A * BC - D question appears'); t.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote'],default='basic')
     e=sub.add_parser('predict'); e.add_argument('--data',type=Path,default=Path('validation.csv')); e.add_argument('--adapter',type=Path); e.add_argument('--output',type=Path,default=Path('predictions.csv')); e.add_argument('--batch',type=int,default=8); e.add_argument('--limit',type=int,default=0)
-    e.add_argument('--max-new-tokens',type=int,default=64,choices=range(1,129),metavar='1..128'); e.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2'],help='default: from the adapter run config')
+    e.add_argument('--max-new-tokens',type=int,default=64,choices=range(1,129),metavar='1..128'); e.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote'],help='default: from the adapter run config')
     e.add_argument('--rep-penalty',type=float,default=None,help='default: model generation_config value; training samples with 1.0')
     s=sub.add_parser('sample'); s.add_argument('--data',type=Path,default=Path('train.csv')); s.add_argument('--adapter',type=Path); s.add_argument('--output',type=Path,required=True)
-    s.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2'],default='split'); s.add_argument('--match',default='.*',help='regex on the expression'); s.add_argument('--k',type=int,default=8)
+    s.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote'],default='split'); s.add_argument('--match',default='.*',help='regex on the expression'); s.add_argument('--k',type=int,default=8)
     s.add_argument('--temperature',type=float,default=1.0); s.add_argument('--batch',type=int,default=16); s.add_argument('--seed',type=int,default=42)
-    d=sub.add_parser('decompose'); d.add_argument('--data',type=Path,default=Path('train.csv')); d.add_argument('--adapter',type=Path); d.add_argument('--output',type=Path,required=True); d.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2'],default='split'); d.add_argument('--sub-split',action='store_true',help='also split the final subtraction into tens then ones, and cover A * B0 - D')
-    d.add_argument('--cover-zero',action='store_true',help='also write traces for A * B0 - D'); d.add_argument('--chunk',action='store_true',help='write the sum and the difference in two-digit chunks (train on these with --prompt chunk)'); d.add_argument('--order2',action='store_true',help='practice traces in a second order (A * B0, minus D, plus A * C) for the order2 prompt; use with sft --extra'); d.add_argument('--retries',type=int,default=0,help='sampled retries for questions whose greedy trace misses the label'); d.add_argument('--temperature',type=float,default=0.8)
-    f=sub.add_parser('sft'); f.add_argument('--data',type=Path,required=True); f.add_argument('--output',type=Path,required=True); f.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2'],default='split')
+    d=sub.add_parser('decompose'); d.add_argument('--data',type=Path,default=Path('train.csv')); d.add_argument('--adapter',type=Path); d.add_argument('--output',type=Path,required=True); d.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote'],default='split'); d.add_argument('--sub-split',action='store_true',help='also split the final subtraction into tens then ones, and cover A * B0 - D')
+    d.add_argument('--cover-zero',action='store_true',help='also write traces for A * B0 - D'); d.add_argument('--chunk',action='store_true',help='write the sum and the difference in two-digit chunks (train on these with --prompt chunk)'); d.add_argument('--vote',action='store_true',help='three-route traces for A * BC - D (train on these with --prompt vote)'); d.add_argument('--vote-mixed',type=int,default=1,help='mixed traces kept per question'); d.add_argument('--vote-passes',type=int,default=6,help='extra sampled passes that collect mixed traces'); d.add_argument('--order2',action='store_true',help='practice traces in a second order (A * B0, minus D, plus A * C) for the order2 prompt; use with sft --extra'); d.add_argument('--retries',type=int,default=0,help='sampled retries for questions whose greedy trace misses the label'); d.add_argument('--temperature',type=float,default=0.8)
+    f=sub.add_parser('sft'); f.add_argument('--data',type=Path,required=True); f.add_argument('--output',type=Path,required=True); f.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote'],default='split')
     f.add_argument('--rank',type=int,default=8); f.add_argument('--alpha',type=float,default=0); f.add_argument('--targets',default='q_proj,v_proj'); f.add_argument('--lr',type=float,default=2e-4)
     f.add_argument('--epochs',type=int,default=3); f.add_argument('--batch',type=int,default=16); f.add_argument('--repeat-split',type=int,default=1); f.add_argument('--extra',type=Path,help='practice traces from decompose --order2'); f.add_argument('--repeat-extra',type=int,default=1); f.add_argument('--repeat-recovered',type=int,default=1,help='extra weight for traces recovered by sampling'); f.add_argument('--seed',type=int,default=42)
     v=sub.add_parser('average'); v.add_argument('--runs',type=Path,nargs='+',required=True,help='run folders fine-tuned from the same adapter'); v.add_argument('--output',type=Path,required=True)

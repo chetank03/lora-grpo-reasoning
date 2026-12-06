@@ -35,7 +35,7 @@ Every training run writes `config.json` (all args incl. seed), `history.json` (T
 Single greedy completion, at most 128 new tokens, fixed prompt (`reward.messages`) and parser (`reward.parse_answer`); prompt never sees row id or difficulty.
 
 ## Training flags
-`--rank --alpha --targets` (LoRA), `--lr --steps --seed`, `--num-gen` (group size G), `--accum` (completions per step = 2*accum), `--temperature --beta` (KL), `--max-completion`, `--reward basic|shaped|format|split|chunk`, `--repeat-hard N` (reweight toward `A * BC - D`), `--curriculum` (easy to hard, no shuffle), `--prompt basic|steps|split|split2|chunk|borrow` (prediction reuses the training prompt from the run config). `decompose --order2` writes practice traces in a second order (A * B0, minus D, plus A * C) for the `order2` prompt; `sft --extra FILE --repeat-extra N` adds them to the warm start.
+`--rank --alpha --targets` (LoRA), `--lr --steps --seed`, `--num-gen` (group size G), `--accum` (completions per step = 2*accum), `--temperature --beta` (KL), `--max-completion`, `--reward basic|shaped|format|split|chunk`, `--repeat-hard N` (reweight toward `A * BC - D`), `--curriculum` (easy to hard, no shuffle), `--prompt basic|steps|split|split2|chunk|borrow` (prediction reuses the training prompt from the run config). `decompose --order2` writes practice traces in a second order (A * B0, minus D, plus A * C) for the `order2` prompt; `sft --extra FILE --repeat-extra N` adds them to the warm start. `decompose --vote` (with `--vote-mixed`, `--vote-passes`) writes three-route traces for the `vote` prompt.
 
 ## SFT warm start (optional stage)
 ```bash
@@ -110,6 +110,9 @@ Inference is unchanged: one adapter, one greedy completion per question. The ave
 | o2_sft_s46 / _s43 (SFT only: round-2 traces plus 289 practice traces from `decompose --order2`, repeated 3x, A100) | split (practice traces: order2) | LoRA r=7 on q,k,v,o | 99.33% / 99.33% | - | - | 98% / 98% | - |
 | o2_grpo1200_s46 / _s43 (GRPO from the row above, A100) | split | 1,200 steps, same GRPO settings | 99.33% / 99.33% (train 99.56% / 99.61%; sampled val 4757 / 4755) | - | - | 98% / 98% | - |
 | o2_sharp_s43 / _s44 / _s45 (temperature-1.3 stage from o2_grpo1200_s46) and o2_avg3 (their `average`) | split | 1,200 steps at temperature 1.3 | 99.33% / 99.33% / 99.67%, average 99.67% (train 99.72% / 99.61% / 99.78%, average 99.83%; sampled val 4743 / 4763 / 4771, average 4771) | - | - | 99% / 98% / 99%, average 99% | - |
+| vote_sft_s46 / _s43 (SFT only, `vote` prompt: A * BC - D worked three ways on three lines, FINAL is the value two routes share; traces from `decompose --vote` where all three routes reach the label, A100) | vote | LoRA r=7 on q,k,v,o | 99.00% / 99.00% (on every miss the second and third routes repeat the first route's wrong value) | - | - | 97% / 97% | - |
+| vote2_sft_s46 / _s43 (SFT only, same plus 72 mixed traces where one route misses; the missed line is context only, A100) | vote | LoRA r=7 on q,k,v,o | 99.00% / 99.67% (routes now differ when one slips; FINAL follows the majority in 6 of 7 such validation questions for seed 46) | - | - | 97% / 99% | - |
+| vote2_grpo1200_s46 / _s43 (GRPO from the row above, A100) | vote | 1,200 steps, lr 5e-5, G=8, T=1.0, `--reward basic --repeat-hard 5` | 98.67% / 99.00% (train 99.61% / 99.67%; sampled val 4725 / 4716) | - | - | 96% / 99% | 88 min |
 
 All runs use LoRA r=8 on q_proj, v_proj (540,672 params) on an RTX 5070 Ti unless the row says otherwise. Peak memory 1.2 to 1.4 GiB.
 
@@ -120,3 +123,4 @@ Accuracy on the 1,800 training questions: about 99.2% for the round-2 models (sf
 
 Weight averaging: the temperature-1.3 runs all start from r2_grpo1200_s46, so their LoRA weights can be averaged. Every average (3, 5, 7 or 9 adapters) scores 100% on validation and 4781 to 4791 on sampled validation, against 4760 to 4787 for the single runs; more than three adapters gives no further gain.
 Negative results from the last sessions: a worked example with a carry and a borrow in the prompt (`borrow`) and extra subtraction practice from a second ordering of the steps (`order2`) both leave validation and sampled validation at or below the plain round-2 recipe, and two more seeds of that recipe (47, 48) score below seed 46.
+Three routes in one answer (`vote`): the answer to A * BC - D is worked three ways in one completion (longest trace 108 tokens) and FINAL is the value two routes share. With mixed traces the routes are worked separately and the majority does rescue some slips, but the longer answer costs more than it gains: after GRPO the shared products themselves start to slip (57 * 70 = 4090) and two routes often make the same slip, so validation and sampled validation end below the single-route recipe.
