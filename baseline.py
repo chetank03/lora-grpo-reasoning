@@ -42,7 +42,9 @@ def train(a):
     assert (2*a.accum)%a.num_gen==0, '2*accum must be divisible by num_gen'
     a.output.mkdir(parents=True,exist_ok=True)
     (a.output/'config.json').write_text(json.dumps({k:str(v) for k,v in vars(a).items()},indent=2))
+    extra=[r for r in rows if r['id'] in set(a.repeat_ids.read_text().split())]*(a.repeat_ids_n-1) if a.repeat_ids else []  # e.g. boundary_ids.txt from sft
     if a.repeat_hard>1: rows+=[r for r in rows if re.fullmatch(TWO_DIGIT,r['expression'])]*(a.repeat_hard-1)  # reweight toward A * BC - D
+    rows+=extra
     ds=Dataset.from_list([{'prompt':messages(r['expression'],a.prompt),'answer':int(r['answer']),'expression':r['expression']} for r in rows])
     # num_gen completions per prompt; 2 completions per forward/backward microbatch; 2*accum completions per optimizer step.
     cfg=GRPOConfig(output_dir=str(a.output),max_steps=a.steps,per_device_train_batch_size=2,gradient_accumulation_steps=a.accum,num_generations=a.num_gen,max_prompt_length=384,max_completion_length=a.max_completion,learning_rate=a.lr,temperature=a.temperature,top_p=1.0,top_k=None,beta=a.beta,loss_type='grpo',num_iterations=1,fp16=not bf16,bf16=bf16,gradient_checkpointing=True,gradient_checkpointing_kwargs={'use_reentrant':False},use_vllm=False,logging_steps=5,save_strategy='no',report_to='none',remove_unused_columns=False,shuffle_dataset=not a.curriculum,seed=a.seed)
@@ -122,6 +124,14 @@ def gen(model,tok,exprs,prompt,batch=32,temperature=0):
             ids=model.generate(**inputs,max_new_tokens=128,pad_token_id=tok.pad_token_id,use_cache=True,**kw)
         out+=tok.batch_decode(ids[:,inputs['input_ids'].shape[1]:],skip_special_tokens=True)
     return out
+
+def near_boundary(completion):
+    """True when the last subtraction P - D of a trace has tens digits equal or one apart, so the ones column decides
+    whether the hundreds digit changes (the step the model slips on most). Used only to choose which of the provided
+    training questions to repeat; it reads the numbers the model wrote in its own verified trace."""
+    import re
+    m=re.findall(r'(\d+) - (\d+) = \d+',completion)
+    return bool(m) and -10<=int(m[-1][0])%100-int(m[-1][1])<=9
 
 def decompose(a):
     """Build SFT data from the model's own outputs. For A * BC - D the model is asked each sub-step as its own
@@ -265,11 +275,14 @@ def sft(a):
     n=sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f'Trainable parameters: {n:,}'); assert 0<n<=CAP
     data=[json.loads(l) for l in a.data.read_text().splitlines()]
+    near=[d for d in data if d['kind']=='split' and near_boundary(d['completion'])]
     data+=[d for d in data if d['kind'] in ('split','vote')]*(a.repeat_split-1)
+    data+=near*(a.repeat_boundary-1)
     data+=[d for d in data if d.get('recovered')]*(a.repeat_recovered-1)
     if a.extra: data+=[json.loads(l) for l in a.extra.read_text().splitlines()]*a.repeat_extra  # practice traces (own prompt)
     a.output.mkdir(parents=True,exist_ok=True)
     (a.output/'config.json').write_text(json.dumps({k:str(v) for k,v in vars(a).items()},indent=2))
+    (a.output/'boundary_ids.txt').write_text('\n'.join(d['id'] for d in near)+'\n'); print(f'near-boundary traces: {len(near)}')
     tok.padding_side='right'
     def encode(batch):
         P=[tok.apply_chat_template(messages(d['expression'],d.get('prompt',a.prompt)),tokenize=False,add_generation_prompt=True) for d in batch]
@@ -317,7 +330,7 @@ if __name__=='__main__':
     t.add_argument('--alpha',type=float,default=0,help='LoRA alpha (0 = 2*rank)'); t.add_argument('--targets',default='q_proj,v_proj')
     t.add_argument('--num-gen',type=int,default=4); t.add_argument('--accum',type=int,default=4); t.add_argument('--temperature',type=float,default=0.9)
     t.add_argument('--beta',type=float,default=0.02); t.add_argument('--max-completion',type=int,default=64)
-    t.add_argument('--reward',choices=['basic','shaped','format','split','chunk'],default='basic'); t.add_argument('--curriculum',action='store_true'); t.add_argument('--init-adapter',type=Path,help='start GRPO from this adapter (SFT warm start)'); t.add_argument('--repeat-hard',type=int,default=1,help='times each A * BC - D question appears'); t.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote'],default='basic')
+    t.add_argument('--reward',choices=['basic','shaped','format','split','chunk'],default='basic'); t.add_argument('--curriculum',action='store_true'); t.add_argument('--init-adapter',type=Path,help='start GRPO from this adapter (SFT warm start)'); t.add_argument('--repeat-ids',type=Path,help='file of training ids to repeat (boundary_ids.txt written by sft)'); t.add_argument('--repeat-ids-n',type=int,default=1); t.add_argument('--repeat-hard',type=int,default=1,help='times each A * BC - D question appears'); t.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote'],default='basic')
     e=sub.add_parser('predict'); e.add_argument('--data',type=Path,default=Path('validation.csv')); e.add_argument('--adapter',type=Path); e.add_argument('--output',type=Path,default=Path('predictions.csv')); e.add_argument('--batch',type=int,default=8); e.add_argument('--limit',type=int,default=0)
     e.add_argument('--max-new-tokens',type=int,default=64,choices=range(1,129),metavar='1..128'); e.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote'],help='default: from the adapter run config')
     e.add_argument('--rep-penalty',type=float,default=None,help='default: model generation_config value; training samples with 1.0')
@@ -328,6 +341,6 @@ if __name__=='__main__':
     d.add_argument('--cover-zero',action='store_true',help='also write traces for A * B0 - D'); d.add_argument('--chunk',action='store_true',help='write the sum and the difference in two-digit chunks (train on these with --prompt chunk)'); d.add_argument('--vote',action='store_true',help='three-route traces for A * BC - D (train on these with --prompt vote)'); d.add_argument('--vote-mixed',type=int,default=1,help='mixed traces kept per question'); d.add_argument('--vote-passes',type=int,default=6,help='extra sampled passes that collect mixed traces'); d.add_argument('--order2',action='store_true',help='practice traces in a second order (A * B0, minus D, plus A * C) for the order2 prompt; use with sft --extra'); d.add_argument('--retries',type=int,default=0,help='sampled retries for questions whose greedy trace misses the label'); d.add_argument('--temperature',type=float,default=0.8)
     f=sub.add_parser('sft'); f.add_argument('--data',type=Path,required=True); f.add_argument('--output',type=Path,required=True); f.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote'],default='split')
     f.add_argument('--rank',type=int,default=8); f.add_argument('--alpha',type=float,default=0); f.add_argument('--targets',default='q_proj,v_proj'); f.add_argument('--lr',type=float,default=2e-4)
-    f.add_argument('--epochs',type=int,default=3); f.add_argument('--batch',type=int,default=16); f.add_argument('--repeat-split',type=int,default=1); f.add_argument('--extra',type=Path,help='practice traces from decompose --order2'); f.add_argument('--repeat-extra',type=int,default=1); f.add_argument('--repeat-recovered',type=int,default=1,help='extra weight for traces recovered by sampling'); f.add_argument('--seed',type=int,default=42)
+    f.add_argument('--epochs',type=int,default=3); f.add_argument('--batch',type=int,default=16); f.add_argument('--repeat-split',type=int,default=1); f.add_argument('--repeat-boundary',type=int,default=1,help='extra weight for traces whose last subtraction sits at a hundred boundary'); f.add_argument('--extra',type=Path,help='practice traces from decompose --order2'); f.add_argument('--repeat-extra',type=int,default=1); f.add_argument('--repeat-recovered',type=int,default=1,help='extra weight for traces recovered by sampling'); f.add_argument('--seed',type=int,default=42)
     v=sub.add_parser('average'); v.add_argument('--runs',type=Path,nargs='+',required=True,help='run folders fine-tuned from the same adapter'); v.add_argument('--output',type=Path,required=True)
     a=p.parse_args(); {'train':train,'predict':predict,'sample':sample,'decompose':decompose,'sft':sft,'average':average}[a.mode](a)
