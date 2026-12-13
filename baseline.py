@@ -151,8 +151,40 @@ def decompose(a):
     if a.adapter: model=PeftModel.from_pretrained(model,str(a.adapter))
     model.eval(); model.config.use_cache=True
     with open(a.data,newline='') as f: rows=list(csv.DictReader(f))
-    pat=r'(\d+) \* (\d)(\d) - (\d+)' if (a.sub_split or a.cover_zero or a.chunk or a.order2 or a.vote or a.comp or a.low) else TWO_DIGIT
+    pat=r'(\d+) \* (\d)(\d) - (\d+)' if (a.sub_split or a.cover_zero or a.chunk or a.order2 or a.vote or a.comp or a.low or a.routes) else TWO_DIGIT
     hard=[(r,re.fullmatch(pat,r['expression']).groups()) for r in rows if re.fullmatch(pat,r['expression'])]
+    if a.routes:
+        # Single-step practice from the provided hard questions. Each A * BC - D is worked along several routes (as
+        # written and with the factors swapped; adding then subtracting, subtracting then adding, rounding the tens up,
+        # taking the tens of D first). Every number is a model answer and a route counts only if it ends on the
+        # training label. The additions and subtractions with a four-digit number on such routes are written out as
+        # one-line items in the usual format, for `sft --extra`.
+        def ask(exprs):
+            keys=list(exprs); res=[parse_answer(t) for t in gen(model,tok,[exprs[k] for k in keys],a.prompt)]
+            return {k:v for k,v in zip(keys,res) if v!=INVALID and v>=0}
+        Q={}  # (row index, 0 as written / 1 factors swapped) -> first factor, tens digit, ones digit, D, label
+        for i,(r,(A,B,C,D)) in enumerate(hard):
+            Q[i,0]=(A,B,C,int(D),int(r['answer']))
+            if len(A)==2: Q[i,1]=(B+C,A[0],A[1],int(D),int(r['answer']))
+        routes=[]  # (key, [(step, model answer), (step, model answer)])
+        def chain(keys,first,second):
+            r1=ask({k:first(k) for k in keys}); r2=ask({k:second(k,r1[k]) for k in r1})
+            routes.extend((k,[(first(k),r1[k]),(second(k,r1[k]),r2[k])]) for k in r2); return r1
+        x=ask({k:f'{v[0]} * {v[1]}0' for k,v in Q.items()}); y=ask({k:f'{Q[k][0]} * {Q[k][2]}' for k in x if Q[k][2]!='0'})
+        P=chain(list(y),lambda k:f'{x[k]} + {y[k]}',lambda k,p:f'{p} - {Q[k][3]}')
+        chain([k for k in y if x[k]>=Q[k][3]],lambda k:f'{x[k]} - {Q[k][3]}',lambda k,m:f'{m} + {y[k]}')
+        X=ask({k:f'{Q[k][0]} * '+(f'{int(Q[k][1])+1}0' if Q[k][1]!='9' else '100') for k in y}); w=ask({k:f'{Q[k][0]} * {10-int(Q[k][2])}' for k in X})
+        chain(list(w),lambda k:f'{X[k]} - {w[k]}',lambda k,p:f'{p} - {Q[k][3]}')
+        chain([k for k in w if X[k]>=Q[k][3]],lambda k:f'{X[k]} - {Q[k][3]}',lambda k,v:f'{v} - {w[k]}')
+        chain([k for k in P if k[1]==0 and Q[k][3]>=10 and Q[k][3]%10],lambda k:f'{P[k]} - {Q[k][3]//10}0',lambda k,m:f'{m} - {Q[k][3]%10}')
+        items={}
+        for k,steps in routes:
+            if steps[-1][1]!=Q[k][4]: continue
+            for step,val in steps:
+                if max(len(n) for n in re.findall(r'\d+',step))>=4 or val>=1000: items.setdefault(step,(hard[k[0]][0]['id'],val))
+        a.output.parent.mkdir(parents=True,exist_ok=True)
+        a.output.write_text(''.join(json.dumps({'id':f'{q}_step{j}','expression':s,'kind':'step','completion':f'{s} = {v}\nFINAL: {v}'})+'\n' for j,(s,(q,v)) in enumerate(items.items())))
+        print(f'routes ending on the label: {sum(s[-1][1]==Q[k][4] for k,s in routes)}/{len(routes)}; four-digit steps kept: {len(items)}'); return
     def build(todo,temperature):  # one pass over the questions in todo; returns {row index: verified trace}
         ask=lambda exprs:[parse_answer(t) for t in gen(model,tok,exprs,a.prompt,temperature=temperature)]
         lines={i:[] for i in todo}; alive=set(todo)
@@ -315,7 +347,8 @@ def sft(a):
     from peft import LoraConfig, get_peft_model
     from transformers import set_seed
     set_seed(a.seed); model,tok,bf16=load_base()
-    model=get_peft_model(model,LoraConfig(task_type='CAUSAL_LM',r=a.rank,lora_alpha=a.alpha or 2*a.rank,target_modules=a.targets.split(','),lora_dropout=0.0,bias='none'))
+    up=a.rank_up.split(',') if a.rank_up else []  # these modules get rank+1 (same alpha/rank), to use the rest of the parameter budget
+    model=get_peft_model(model,LoraConfig(task_type='CAUSAL_LM',r=a.rank,lora_alpha=a.alpha or 2*a.rank,target_modules=a.targets.split(','),lora_dropout=0.0,bias='none',rank_pattern={m:a.rank+1 for m in up},alpha_pattern={m:(a.alpha or 2*a.rank)*(a.rank+1)/a.rank for m in up}))
     for p in model.parameters():
         if p.requires_grad: p.data=p.data.float()
     n=sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -386,9 +419,9 @@ if __name__=='__main__':
     s.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote','comp','rev','low'],default='split'); s.add_argument('--match',default='.*',help='regex on the expression'); s.add_argument('--k',type=int,default=8)
     s.add_argument('--temperature',type=float,default=1.0); s.add_argument('--batch',type=int,default=16); s.add_argument('--seed',type=int,default=42)
     d=sub.add_parser('decompose'); d.add_argument('--data',type=Path,default=Path('train.csv')); d.add_argument('--adapter',type=Path); d.add_argument('--output',type=Path,required=True); d.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote','comp','rev','low'],default='split'); d.add_argument('--sub-split',action='store_true',help='also split the final subtraction into tens then ones, and cover A * B0 - D')
-    d.add_argument('--cover-zero',action='store_true',help='also write traces for A * B0 - D'); d.add_argument('--chunk',action='store_true',help='write the sum and the difference in two-digit chunks (train on these with --prompt chunk)'); d.add_argument('--low',action='store_true',help='traces with no four-digit step (train on these with --prompt low)'); d.add_argument('--comp',action='store_true',help='complement traces for the final subtraction (train on these with --prompt comp)'); d.add_argument('--vote',action='store_true',help='three-route traces for A * BC - D (train on these with --prompt vote)'); d.add_argument('--vote-mixed',type=int,default=1,help='mixed traces kept per question'); d.add_argument('--vote-passes',type=int,default=6,help='extra sampled passes that collect mixed traces'); d.add_argument('--order2',action='store_true',help='practice traces in a second order (A * B0, minus D, plus A * C) for the order2 prompt; use with sft --extra'); d.add_argument('--retries',type=int,default=0,help='sampled retries for questions whose greedy trace misses the label'); d.add_argument('--temperature',type=float,default=0.8)
+    d.add_argument('--cover-zero',action='store_true',help='also write traces for A * B0 - D'); d.add_argument('--chunk',action='store_true',help='write the sum and the difference in two-digit chunks (train on these with --prompt chunk)'); d.add_argument('--routes',action='store_true',help='write one-line practice items: the four-digit steps of several label-checked routes through each hard question (for sft --extra)'); d.add_argument('--low',action='store_true',help='traces with no four-digit step (train on these with --prompt low)'); d.add_argument('--comp',action='store_true',help='complement traces for the final subtraction (train on these with --prompt comp)'); d.add_argument('--vote',action='store_true',help='three-route traces for A * BC - D (train on these with --prompt vote)'); d.add_argument('--vote-mixed',type=int,default=1,help='mixed traces kept per question'); d.add_argument('--vote-passes',type=int,default=6,help='extra sampled passes that collect mixed traces'); d.add_argument('--order2',action='store_true',help='practice traces in a second order (A * B0, minus D, plus A * C) for the order2 prompt; use with sft --extra'); d.add_argument('--retries',type=int,default=0,help='sampled retries for questions whose greedy trace misses the label'); d.add_argument('--temperature',type=float,default=0.8)
     f=sub.add_parser('sft'); f.add_argument('--data',type=Path,required=True); f.add_argument('--output',type=Path,required=True); f.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote','comp','rev','low'],default='split')
     f.add_argument('--rank',type=int,default=8); f.add_argument('--alpha',type=float,default=0); f.add_argument('--targets',default='q_proj,v_proj'); f.add_argument('--lr',type=float,default=2e-4)
-    f.add_argument('--rev',action='store_true',help='rewrite addition and subtraction lines with the result digits right to left (use with --prompt rev)'); f.add_argument('--epochs',type=int,default=3); f.add_argument('--batch',type=int,default=16); f.add_argument('--repeat-split',type=int,default=1); f.add_argument('--repeat-boundary',type=int,default=1,help='extra weight for traces whose last subtraction sits at a hundred boundary'); f.add_argument('--extra',type=Path,help='practice traces from decompose --order2'); f.add_argument('--repeat-extra',type=int,default=1); f.add_argument('--repeat-recovered',type=int,default=1,help='extra weight for traces recovered by sampling'); f.add_argument('--seed',type=int,default=42)
+    f.add_argument('--rank-up',help='comma-separated modules that get rank+1, e.g. k_proj,v_proj'); f.add_argument('--rev',action='store_true',help='rewrite addition and subtraction lines with the result digits right to left (use with --prompt rev)'); f.add_argument('--epochs',type=int,default=3); f.add_argument('--batch',type=int,default=16); f.add_argument('--repeat-split',type=int,default=1); f.add_argument('--repeat-boundary',type=int,default=1,help='extra weight for traces whose last subtraction sits at a hundred boundary'); f.add_argument('--extra',type=Path,help='practice traces from decompose --order2'); f.add_argument('--repeat-extra',type=int,default=1); f.add_argument('--repeat-recovered',type=int,default=1,help='extra weight for traces recovered by sampling'); f.add_argument('--seed',type=int,default=42)
     v=sub.add_parser('average'); v.add_argument('--runs',type=Path,nargs='+',required=True,help='run folders fine-tuned from the same adapter'); v.add_argument('--output',type=Path,required=True)
     a=p.parse_args(); {'train':train,'predict':predict,'sample':sample,'decompose':decompose,'sft':sft,'average':average}[a.mode](a)
