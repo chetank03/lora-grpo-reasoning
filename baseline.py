@@ -151,7 +151,7 @@ def decompose(a):
     if a.adapter: model=PeftModel.from_pretrained(model,str(a.adapter))
     model.eval(); model.config.use_cache=True
     with open(a.data,newline='') as f: rows=list(csv.DictReader(f))
-    pat=r'(\d+) \* (\d)(\d) - (\d+)' if (a.sub_split or a.cover_zero or a.chunk or a.order2 or a.vote or a.comp) else TWO_DIGIT
+    pat=r'(\d+) \* (\d)(\d) - (\d+)' if (a.sub_split or a.cover_zero or a.chunk or a.order2 or a.vote or a.comp or a.low) else TWO_DIGIT
     hard=[(r,re.fullmatch(pat,r['expression']).groups()) for r in rows if re.fullmatch(pat,r['expression'])]
     def build(todo,temperature):  # one pass over the questions in todo; returns {row index: verified trace}
         ask=lambda exprs:[parse_answer(t) for t in gen(model,tok,exprs,a.prompt,temperature=temperature)]
@@ -269,7 +269,26 @@ def decompose(a):
         L=ask({i:f'{hund[i]} + {s[i]}' for i in s})
         return {i:'\n'.join(lines[i]+[f'100 - {D(i)} = {c[i]}',f'{P[i]} - 100 = {Q[i]}',f'{lo[i]} + {c[i]} = {s[i]}',f'{hund[i]} + {s[i]} = {L[i]}'])+f'\nFINAL: {L[i]}' for i in L if L[i]==int(hard[i][0]['answer'])}
     if a.chunk: build=build_chunk
+    plain=build
+    def build_low(todo,temperature):
+        # No step has a four-digit number: A * B (tens digit, without its zero), A * C, A * C - D, then A * B plus that
+        # result without its last digit; the answer is this sum followed by that last digit. Code only cuts and joins
+        # digit strings; every result is a model answer, and a trace is kept only if it ends on the training label.
+        # Questions where C is 0 or A * C is smaller than D keep the usual four-line trace.
+        def ask(exprs):
+            keys=list(exprs); res=[parse_answer(t) for t in gen(model,tok,[exprs[k] for k in keys],a.prompt,temperature=temperature)]
+            return {k:v for k,v in zip(keys,res) if v!=INVALID and v>=0}
+        A,B,C,D=[lambda i,k=k:hard[i][1][k] for k in range(4)]
+        two=[i for i in todo if C(i)!='0']
+        q=ask({i:f'{A(i)} * {B(i)}' for i in two}); y=ask({i:f'{A(i)} * {C(i)}' for i in q})
+        main=[i for i in y if y[i]>=int(D(i))]
+        z=ask({i:f'{y[i]} - {D(i)}' for i in main}); pre={i:str(z[i])[:-1] or '0' for i in z}
+        s=ask({i:f'{q[i]} + {pre[i]}' for i in z})
+        out={i:f'{A(i)} * {B(i)} = {q[i]}\n{A(i)} * {C(i)} = {y[i]}\n{y[i]} - {D(i)} = {z[i]}\n{q[i]} + {pre[i]} = {s[i]}\nFINAL: {s[i]}{str(z[i])[-1]}' for i in s if f'{s[i]}{str(z[i])[-1]}'==hard[i][0]['answer'].strip()}
+        out.update(plain([i for i in todo if i not in two or (i in y and y[i]<int(D(i)))],temperature))
+        return out
     if a.comp: build=build_comp
+    if a.low: build=build_low
     if a.vote: build=build_vote
     done=build(list(range(len(hard))),0); first=set(done)
     for _ in range(a.retries):  # sampled retries for the questions whose greedy trace missed the label
@@ -359,16 +378,16 @@ if __name__=='__main__':
     t.add_argument('--alpha',type=float,default=0,help='LoRA alpha (0 = 2*rank)'); t.add_argument('--targets',default='q_proj,v_proj')
     t.add_argument('--num-gen',type=int,default=4); t.add_argument('--accum',type=int,default=4); t.add_argument('--temperature',type=float,default=0.9)
     t.add_argument('--beta',type=float,default=0.02); t.add_argument('--max-completion',type=int,default=64)
-    t.add_argument('--reward',choices=['basic','shaped','format','split','chunk'],default='basic'); t.add_argument('--curriculum',action='store_true'); t.add_argument('--init-adapter',type=Path,help='start GRPO from this adapter (SFT warm start)'); t.add_argument('--repeat-ids',type=Path,help='file of training ids to repeat (boundary_ids.txt written by sft)'); t.add_argument('--repeat-ids-n',type=int,default=1); t.add_argument('--repeat-hard',type=int,default=1,help='times each A * BC - D question appears'); t.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote','comp','rev'],default='basic')
+    t.add_argument('--reward',choices=['basic','shaped','format','split','chunk'],default='basic'); t.add_argument('--curriculum',action='store_true'); t.add_argument('--init-adapter',type=Path,help='start GRPO from this adapter (SFT warm start)'); t.add_argument('--repeat-ids',type=Path,help='file of training ids to repeat (boundary_ids.txt written by sft)'); t.add_argument('--repeat-ids-n',type=int,default=1); t.add_argument('--repeat-hard',type=int,default=1,help='times each A * BC - D question appears'); t.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote','comp','rev','low'],default='basic')
     e=sub.add_parser('predict'); e.add_argument('--data',type=Path,default=Path('validation.csv')); e.add_argument('--adapter',type=Path); e.add_argument('--output',type=Path,default=Path('predictions.csv')); e.add_argument('--batch',type=int,default=8); e.add_argument('--limit',type=int,default=0)
-    e.add_argument('--max-new-tokens',type=int,default=64,choices=range(1,129),metavar='1..128'); e.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote','comp','rev'],help='default: from the adapter run config')
+    e.add_argument('--max-new-tokens',type=int,default=64,choices=range(1,129),metavar='1..128'); e.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote','comp','rev','low'],help='default: from the adapter run config')
     e.add_argument('--rep-penalty',type=float,default=None,help='default: model generation_config value; training samples with 1.0')
     s=sub.add_parser('sample'); s.add_argument('--data',type=Path,default=Path('train.csv')); s.add_argument('--adapter',type=Path); s.add_argument('--output',type=Path,required=True)
-    s.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote','comp','rev'],default='split'); s.add_argument('--match',default='.*',help='regex on the expression'); s.add_argument('--k',type=int,default=8)
+    s.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote','comp','rev','low'],default='split'); s.add_argument('--match',default='.*',help='regex on the expression'); s.add_argument('--k',type=int,default=8)
     s.add_argument('--temperature',type=float,default=1.0); s.add_argument('--batch',type=int,default=16); s.add_argument('--seed',type=int,default=42)
-    d=sub.add_parser('decompose'); d.add_argument('--data',type=Path,default=Path('train.csv')); d.add_argument('--adapter',type=Path); d.add_argument('--output',type=Path,required=True); d.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote','comp','rev'],default='split'); d.add_argument('--sub-split',action='store_true',help='also split the final subtraction into tens then ones, and cover A * B0 - D')
-    d.add_argument('--cover-zero',action='store_true',help='also write traces for A * B0 - D'); d.add_argument('--chunk',action='store_true',help='write the sum and the difference in two-digit chunks (train on these with --prompt chunk)'); d.add_argument('--comp',action='store_true',help='complement traces for the final subtraction (train on these with --prompt comp)'); d.add_argument('--vote',action='store_true',help='three-route traces for A * BC - D (train on these with --prompt vote)'); d.add_argument('--vote-mixed',type=int,default=1,help='mixed traces kept per question'); d.add_argument('--vote-passes',type=int,default=6,help='extra sampled passes that collect mixed traces'); d.add_argument('--order2',action='store_true',help='practice traces in a second order (A * B0, minus D, plus A * C) for the order2 prompt; use with sft --extra'); d.add_argument('--retries',type=int,default=0,help='sampled retries for questions whose greedy trace misses the label'); d.add_argument('--temperature',type=float,default=0.8)
-    f=sub.add_parser('sft'); f.add_argument('--data',type=Path,required=True); f.add_argument('--output',type=Path,required=True); f.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote','comp','rev'],default='split')
+    d=sub.add_parser('decompose'); d.add_argument('--data',type=Path,default=Path('train.csv')); d.add_argument('--adapter',type=Path); d.add_argument('--output',type=Path,required=True); d.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote','comp','rev','low'],default='split'); d.add_argument('--sub-split',action='store_true',help='also split the final subtraction into tens then ones, and cover A * B0 - D')
+    d.add_argument('--cover-zero',action='store_true',help='also write traces for A * B0 - D'); d.add_argument('--chunk',action='store_true',help='write the sum and the difference in two-digit chunks (train on these with --prompt chunk)'); d.add_argument('--low',action='store_true',help='traces with no four-digit step (train on these with --prompt low)'); d.add_argument('--comp',action='store_true',help='complement traces for the final subtraction (train on these with --prompt comp)'); d.add_argument('--vote',action='store_true',help='three-route traces for A * BC - D (train on these with --prompt vote)'); d.add_argument('--vote-mixed',type=int,default=1,help='mixed traces kept per question'); d.add_argument('--vote-passes',type=int,default=6,help='extra sampled passes that collect mixed traces'); d.add_argument('--order2',action='store_true',help='practice traces in a second order (A * B0, minus D, plus A * C) for the order2 prompt; use with sft --extra'); d.add_argument('--retries',type=int,default=0,help='sampled retries for questions whose greedy trace misses the label'); d.add_argument('--temperature',type=float,default=0.8)
+    f=sub.add_parser('sft'); f.add_argument('--data',type=Path,required=True); f.add_argument('--output',type=Path,required=True); f.add_argument('--prompt',choices=['basic','steps','split','split2','chunk','borrow','order2','vote','comp','rev','low'],default='split')
     f.add_argument('--rank',type=int,default=8); f.add_argument('--alpha',type=float,default=0); f.add_argument('--targets',default='q_proj,v_proj'); f.add_argument('--lr',type=float,default=2e-4)
     f.add_argument('--rev',action='store_true',help='rewrite addition and subtraction lines with the result digits right to left (use with --prompt rev)'); f.add_argument('--epochs',type=int,default=3); f.add_argument('--batch',type=int,default=16); f.add_argument('--repeat-split',type=int,default=1); f.add_argument('--repeat-boundary',type=int,default=1,help='extra weight for traces whose last subtraction sits at a hundred boundary'); f.add_argument('--extra',type=Path,help='practice traces from decompose --order2'); f.add_argument('--repeat-extra',type=int,default=1); f.add_argument('--repeat-recovered',type=int,default=1,help='extra weight for traces recovered by sampling'); f.add_argument('--seed',type=int,default=42)
     v=sub.add_parser('average'); v.add_argument('--runs',type=Path,nargs='+',required=True,help='run folders fine-tuned from the same adapter'); v.add_argument('--output',type=Path,required=True)
