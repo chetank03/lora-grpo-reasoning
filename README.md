@@ -11,7 +11,7 @@ Built on the course starter kit (first commit is the kit unmodified; see `STARTE
 | `baseline_fall26.ipynb` | Starter Colab notebook. |
 | `train.csv`, `validation.csv`, `test.csv` | Course data. |
 | `runs/final/` | Final adapter, `config.json`, `stats.json`, `history.json` (committed). |
-| `submission.csv` | Final Kaggle submission. |
+| `submissions/` | Kaggle submission files, one per model (`submission_<run>.csv`). |
 
 ## Setup
 ```bash
@@ -55,7 +55,7 @@ python baseline.py train --init-adapter runs/sft_split/adapter --steps 600 --lr 
 python baseline.py train --init-adapter runs/r2_grpo1200_s46/adapter --steps 1200 --lr 5e-5 --beta 0 --num-gen 8 --temperature 1.3 --max-completion 128 --prompt split --reward split --repeat-hard 5 --seed 43 --output runs/sharp_t13_s43
 # 5. Average the LoRA weights of adapters fine-tuned from the same adapter: one adapter of the same size (946,176 params)
 python baseline.py average --runs runs/sharp_t13 runs/sharp_t13_s43 runs/sharp_t13_s44 runs/sharp_t16 runs/sharp_t13_g16 --output runs/avg5_t13
-python baseline.py predict --adapter runs/avg5_t13/adapter --data test.csv --max-new-tokens 128 --output submission_avg5_t13.csv
+python baseline.py predict --adapter runs/avg5_t13/adapter --data test.csv --max-new-tokens 128 --output submissions/submission_avg5_t13.csv
 ```
 Inference is unchanged: one adapter, one greedy completion per question. The average is taken over training runs, not over predictions.
 
