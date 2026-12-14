@@ -9,6 +9,7 @@ Built on the course starter kit (first commit is the kit unmodified; see `starte
 | `baseline.py` | Training (`train`), inference (`predict`), sampled scoring (`sample`), self-generated traces (`decompose`), warm start (`sft`), weight averaging (`average`). Defaults reproduce the starter baseline. |
 | `reward.py` | Fixed answer parser + rewards (`basic` = starter, `shaped` = partial credit). |
 | `data/` | Course data: `train.csv`, `validation.csv`, `test.csv`, and the Kaggle `sample_submission.csv`. |
+| `runs/final/` | Final adapter (`adapter/`) with its `config.json`, `stats.json` and `history.json`. |
 | `submissions/` | Kaggle submission files, one per model (`submission_<run>.csv`). |
 | `starter/` | Course starter kit, unmodified: `STARTER_README.md`, `baseline_fall26.ipynb`. |
 
@@ -57,6 +58,13 @@ python baseline.py average --runs runs/sharp_t13 runs/sharp_t13_s43 runs/sharp_t
 python baseline.py predict --adapter runs/avg5_t13/adapter --data data/test.csv --max-new-tokens 128 --output submissions/submission_avg5_t13.csv
 ```
 Inference is unchanged: one adapter, one greedy completion per question. The average is taken over training runs, not over predictions.
+
+## Final model
+The two submissions selected on Kaggle are `submissions/submission_t13_seed45.csv` (the temperature-1.3 stage with `--seed 45`, a single adapter) and `submissions/submission_avg5_t13.csv` (the weight average above). Both score 0.99761 on the private leaderboard; the single adapter scores 0.99444 on the public one and the average 0.98888. The single adapter is committed in `runs/final/`:
+```bash
+python baseline.py predict --adapter runs/final/adapter --data data/test.csv --max-new-tokens 128 --output submission.csv
+```
+The submitted file was produced on an A100. Greedy decoding in bf16 is not bit-identical across GPUs: on an RTX 5070 Ti the same adapter gives the same answer on 599 of the 600 test questions.
 
 ## Results (validation, n=300; RTX 5070 Ti, seed 42)
 | Run | Prompt | Settings | All | Easy | Medium | Hard | Train time |

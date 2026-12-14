@@ -1,0 +1,21 @@
+{
+  "mode": "train",
+  "data": "train.csv",
+  "output": "runs/sharp_t13_s45",
+  "steps": "1200",
+  "rank": "8",
+  "lr": "5e-05",
+  "seed": "45",
+  "alpha": "0",
+  "targets": "q_proj,v_proj",
+  "num_gen": "8",
+  "accum": "4",
+  "temperature": "1.3",
+  "beta": "0.0",
+  "max_completion": "128",
+  "reward": "split",
+  "curriculum": "False",
+  "init_adapter": "runs/r2_grpo1200_s46/adapter",
+  "repeat_hard": "5",
+  "prompt": "split"
+}
