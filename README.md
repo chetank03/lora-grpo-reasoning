@@ -64,6 +64,21 @@ The two submissions selected on Kaggle are `submissions/submission_t13_seed45.cs
 ```bash
 python baseline.py predict --adapter runs/final/adapter --data data/test.csv --max-new-tokens 128 --output submission.csv
 ```
+The whole chain that produced it, from the base model (each run's seed is the default 42 unless given):
+```bash
+# GRPO with the split prompt and the format reward (rank 8 on q,v: only used to write the first traces)
+python baseline.py train --steps 600 --lr 1e-4 --beta 0.02 --num-gen 8 --temperature 1.0 --max-completion 128 --prompt split --reward format --repeat-hard 5 --output runs/fmt_hard5
+# round 1: traces, warm start (rank 7 on q,k,v,o from here on), GRPO
+python baseline.py decompose --adapter runs/fmt_hard5/adapter --output sft_traces.jsonl
+python baseline.py sft --data sft_traces.jsonl --prompt split --repeat-split 5 --rank 7 --targets q_proj,k_proj,v_proj,o_proj --output runs/sft_qkvo_r7
+python baseline.py train --init-adapter runs/sft_qkvo_r7/adapter --steps 600 --lr 5e-5 --beta 0 --num-gen 8 --max-completion 128 --prompt split --reward split --repeat-hard 5 --temperature 1.0 --output runs/sft_qkvo_r7_grpo
+# round 2: traces written by the round-1 model, warm start, GRPO
+python baseline.py decompose --adapter runs/sft_qkvo_r7_grpo/adapter --output sft_traces_r2.jsonl
+python baseline.py sft --data sft_traces_r2.jsonl --prompt split --repeat-split 5 --rank 7 --targets q_proj,k_proj,v_proj,o_proj --seed 46 --output runs/r2_sft_s46
+python baseline.py train --init-adapter runs/r2_sft_s46/adapter --steps 1200 --lr 5e-5 --beta 0 --num-gen 8 --max-completion 128 --prompt split --reward split --repeat-hard 5 --temperature 1.0 --seed 46 --output runs/r2_grpo1200_s46
+# temperature-1.3 stage: the final adapter
+python baseline.py train --init-adapter runs/r2_grpo1200_s46/adapter --steps 1200 --lr 5e-5 --beta 0 --num-gen 8 --max-completion 128 --prompt split --reward split --repeat-hard 5 --temperature 1.3 --seed 45 --output runs/final
+```
 The submitted file was produced on an A100. Greedy decoding in bf16 is not bit-identical across GPUs: on an RTX 5070 Ti the same adapter gives the same answer on 599 of the 600 test questions.
 
 ## Results (validation, n=300; RTX 5070 Ti, seed 42)
