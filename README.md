@@ -1,17 +1,16 @@
 # DL Project 2: LoRA + GRPO for arithmetic reasoning
 
 Qwen2.5-0.5B-Instruct, LoRA adapter (at most 1M trainable params), trained with GRPO (TRL) on 1,800 arithmetic questions.
-Built on the course starter kit (first commit is the kit unmodified; see `STARTER_README.md`).
+Built on the course starter kit (first commit is the kit unmodified; see `starter/STARTER_README.md`).
 
 ## Layout
 | File | What |
 |---|---|
 | `baseline.py` | Training (`train`), inference (`predict`), sampled scoring (`sample`), self-generated traces (`decompose`), warm start (`sft`), weight averaging (`average`). Defaults reproduce the starter baseline. |
 | `reward.py` | Fixed answer parser + rewards (`basic` = starter, `shaped` = partial credit). |
-| `baseline_fall26.ipynb` | Starter Colab notebook. |
-| `train.csv`, `validation.csv`, `test.csv` | Course data. |
-| `runs/final/` | Final adapter, `config.json`, `stats.json`, `history.json` (committed). |
+| `data/` | Course data: `train.csv`, `validation.csv`, `test.csv`, and the Kaggle `sample_submission.csv`. |
 | `submissions/` | Kaggle submission files, one per model (`submission_<run>.csv`). |
+| `starter/` | Course starter kit, unmodified: `STARTER_README.md`, `baseline_fall26.ipynb`. |
 
 ## Setup
 ```bash
@@ -24,7 +23,7 @@ python reward.py   # parser/reward self-test
 ## Reproduce
 ```bash
 # 1. Base model
-python baseline.py predict --data validation.csv --output results/base_validation.csv
+python baseline.py predict --data data/validation.csv --output results/base_validation.csv
 # 2. Starter baseline (all defaults)
 python baseline.py train --steps 150 --output runs/baseline
 python baseline.py predict --adapter runs/baseline/adapter --output results/baseline_validation.csv
@@ -55,7 +54,7 @@ python baseline.py train --init-adapter runs/sft_split/adapter --steps 600 --lr 
 python baseline.py train --init-adapter runs/r2_grpo1200_s46/adapter --steps 1200 --lr 5e-5 --beta 0 --num-gen 8 --temperature 1.3 --max-completion 128 --prompt split --reward split --repeat-hard 5 --seed 43 --output runs/sharp_t13_s43
 # 5. Average the LoRA weights of adapters fine-tuned from the same adapter: one adapter of the same size (946,176 params)
 python baseline.py average --runs runs/sharp_t13 runs/sharp_t13_s43 runs/sharp_t13_s44 runs/sharp_t16 runs/sharp_t13_g16 --output runs/avg5_t13
-python baseline.py predict --adapter runs/avg5_t13/adapter --data test.csv --max-new-tokens 128 --output submissions/submission_avg5_t13.csv
+python baseline.py predict --adapter runs/avg5_t13/adapter --data data/test.csv --max-new-tokens 128 --output submissions/submission_avg5_t13.csv
 ```
 Inference is unchanged: one adapter, one greedy completion per question. The average is taken over training runs, not over predictions.
 
@@ -130,7 +129,7 @@ Inference is unchanged: one adapter, one greedy completion per question. The ave
 
 All runs use LoRA r=8 on q_proj, v_proj (540,672 params) on an RTX 5070 Ti unless the row says otherwise. Peak memory 1.2 to 1.4 GiB.
 
-Sampled validation: 16 sampled completions per validation question at temperature 1.0 (`baseline.py sample --data validation.csv --k 16`), 4,800 in total; r2_grpo1200_s46 scores 4777/4800. It separates models that tie on greedy accuracy.
+Sampled validation: 16 sampled completions per validation question at temperature 1.0 (`baseline.py sample --data data/validation.csv --k 16`), 4,800 in total; r2_grpo1200_s46 scores 4777/4800. It separates models that tie on greedy accuracy.
 
 Greedy decoding with `--rep-penalty 1.0` gave identical validation accuracy to the model default (1.1) for all five final adapters.
 Accuracy on the 1,800 training questions: about 99.2% for the round-2 models (sft2_qkvo_r7_grpo 99.22%, sft2_qkvo_r7_grpo1200_s43 99.17%, sft_qkvo_r7_grpo1200 99.22%), 98.83% / 99.06% for sub_qkvo_r7_grpo / _s43. Most remaining errors are the final four-digit minus two-digit subtraction. The round-4 traces raise accuracy on the training questions (more of them now have a trace) but not on validation, so that gain is memorisation, not a better subtraction step.
